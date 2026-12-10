@@ -20,7 +20,8 @@ object BiliExpClient {
         url: String,
         cookie: String,
         method: String = "GET",
-        form: Map<String, String>? = null
+        form: Map<String, String>? = null,
+        referer: String = "https://www.bilibili.com/"
     ): Pair<Int, String> {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -28,7 +29,7 @@ object BiliExpClient {
             readTimeout = 20_000
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", UA)
-            setRequestProperty("Referer", "https://www.bilibili.com/")
+            setRequestProperty("Referer", referer)
             setRequestProperty("Origin", "https://www.bilibili.com")
             setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
             setRequestProperty("Accept-Encoding", "gzip")
@@ -69,13 +70,37 @@ object BiliExpClient {
         url: String,
         cookie: String,
         method: String = "GET",
-        form: Map<String, String>? = null
+        form: Map<String, String>? = null,
+        referer: String = "https://www.bilibili.com/"
     ): JSONObject {
-        val (status, text) = httpRequest(url, cookie, method, form)
+        val (status, text) = httpRequest(url, cookie, method, form, referer)
         if (status !in 200..299) {
             throw IOException("HTTP $status 请求失败")
         }
         return JSONObject(text)
+    }
+
+    private fun ensureDeviceCookies(cookie: String): String {
+        val hasB3 = BiliCookieParser.extractValue(cookie, "buvid3").isNotEmpty()
+        val hasB4 = BiliCookieParser.extractValue(cookie, "buvid4").isNotEmpty()
+        if (hasB3 && hasB4) return cookie
+        return try {
+            val res = requestJson("$API_BASE/x/frontend/finger/spi", cookie)
+            if (res.optInt("code", -1) == 0) {
+                val data = res.optJSONObject("data")
+                val b3 = data?.optString("b_3", "").orEmpty()
+                val b4 = data?.optString("b_4", "").orEmpty()
+                val extra = buildList {
+                    if (!hasB3 && b3.isNotEmpty()) add("buvid3=$b3")
+                    if (!hasB4 && b4.isNotEmpty()) add("buvid4=$b4")
+                }.joinToString("; ")
+                if (extra.isNotEmpty()) BiliCookieParser.mergeCookies(cookie, extra) else cookie
+            } else {
+                cookie
+            }
+        } catch (_: Exception) {
+            cookie
+        }
     }
 
     suspend fun fetchStatus(cookie: String): BiliAccountStatus = withContext(Dispatchers.IO) {
@@ -172,10 +197,11 @@ object BiliExpClient {
         customBvids: String,
         onLog: (String, String) -> Unit
     ): List<BiliVideoCandidate> {
-        val candidates = ArrayList<BiliVideoCandidate>()
+        val customList = ArrayList<BiliVideoCandidate>()
+        val popularList = ArrayList<BiliVideoCandidate>()
         val seenAids = HashSet<Long>()
 
-        fun addFromJson(o: JSONObject?) {
+        fun addTo(target: MutableList<BiliVideoCandidate>, o: JSONObject?) {
             if (o == null) return
             val aid = o.optLong("aid", 0L)
             val bvid = o.optString("bvid", "")
@@ -183,7 +209,7 @@ object BiliExpClient {
             if (aid <= 0L || bvid.isBlank() || cid <= 0L) return
             if (!seenAids.add(aid)) return
             val ownerMid = o.optJSONObject("owner")?.optLong("mid", -1L) ?: -1L
-            candidates.add(
+            target.add(
                 BiliVideoCandidate(
                     aid = aid,
                     bvid = bvid,
@@ -202,7 +228,7 @@ object BiliExpClient {
                     cookie
                 )
                 if (res.optInt("code", -1) == 0) {
-                    addFromJson(res.optJSONObject("data"))
+                    addTo(customList, res.optJSONObject("data"))
                 } else {
                     onLog("warn", "自定义视频 $bvid 获取失败：${res.optString("message")}")
                 }
@@ -212,12 +238,12 @@ object BiliExpClient {
         }
 
         try {
-            val pop = requestJson("$API_BASE/x/web-interface/popular?ps=20&pn=1", cookie)
+            val pop = requestJson("$API_BASE/x/web-interface/popular?ps=30&pn=1", cookie)
             if (pop.optInt("code", -1) == 0) {
                 val list = pop.optJSONObject("data")?.optJSONArray("list")
                 if (list != null) {
                     for (i in 0 until list.length()) {
-                        addFromJson(list.optJSONObject(i))
+                        addTo(popularList, list.optJSONObject(i))
                     }
                 }
             } else {
@@ -227,7 +253,15 @@ object BiliExpClient {
             onLog("warn", "获取热门视频异常：${e.message}")
         }
 
-        return candidates
+        // Avoid hammering the top 3 mega-viral popular videos first (most prone to -403 anti-bot risk control)
+        val reorderedPopular = if (popularList.size > 5) {
+            val rest = popularList.drop(3).shuffled()
+            rest + popularList.take(3)
+        } else {
+            popularList.shuffled()
+        }
+
+        return customList + reorderedPopular
     }
 
     suspend fun runDailyTasks(
@@ -244,7 +278,8 @@ object BiliExpClient {
             onLogStep(item)
         }
 
-        val initial = fetchStatus(account.cookie)
+        val effectiveCookie = ensureDeviceCookies(account.cookie)
+        val initial = fetchStatus(effectiveCookie)
         if (!initial.isLogin) {
             throw IOException("B站 Cookie 已失效或未登录（${initial.navMessage}），请重新登录。")
         }
@@ -264,9 +299,9 @@ object BiliExpClient {
                 log("success", "每日登录任务 (+5 经验) 已完成。")
             } else {
                 log("info", "每日登录尚未入账，正在主动触发…")
-                if (triggerDailyLogin(account.cookie)) didWrite = true
+                if (triggerDailyLogin(effectiveCookie)) didWrite = true
                 delay(900L)
-                val afterLogin = runCatching { fetchStatus(account.cookie) }.getOrNull()
+                val afterLogin = runCatching { fetchStatus(effectiveCookie) }.getOrNull()
                 if (afterLogin?.reward?.login == true) {
                     reward = afterLogin.reward
                     log("success", "每日登录任务 (+5 经验) 已确认到账。")
@@ -283,7 +318,7 @@ object BiliExpClient {
 
         var candidates = emptyList<BiliVideoCandidate>()
         if (!isCancelled() && (needWatch || needShare || needCoins > 0)) {
-            candidates = getCandidateVideos(account.cookie, initial.mid, cfg.customBvids, ::log)
+            candidates = getCandidateVideos(effectiveCookie, initial.mid, cfg.customBvids, ::log)
             if (candidates.isEmpty()) {
                 log("error", "未能获取到可用视频列表，请检查网络或填写自定义 BV 号。")
             }
@@ -296,12 +331,13 @@ object BiliExpClient {
                 reward.watch -> log("success", "每日观看视频任务 (+5 经验) 已完成。")
                 candidates.isNotEmpty() -> {
                     val v = candidates[0]
+                    val videoRef = "https://www.bilibili.com/video/${v.bvid}/"
                     log("info", "正在上报观看心跳：${v.bvid}")
                     try {
                         val nowSec = System.currentTimeMillis() / 1000L
                         val hb = requestJson(
                             "$API_BASE/x/click-interface/web/heartbeat",
-                            account.cookie,
+                            effectiveCookie,
                             method = "POST",
                             form = mapOf(
                                 "aid" to v.aid.toString(),
@@ -316,7 +352,8 @@ object BiliExpClient {
                                 "dt" to "2",
                                 "play_type" to "0",
                                 "csrf" to account.csrf
-                            )
+                            ),
+                            referer = videoRef
                         )
                         if (hb.optInt("code", -1) == 0) {
                             didWrite = true
@@ -325,14 +362,15 @@ object BiliExpClient {
                             log("warn", "心跳返回 ${hb.optInt("code")}，尝试观看历史接口回退…")
                             val hist = requestJson(
                                 "$API_BASE/x/v2/history/report",
-                                account.cookie,
+                                effectiveCookie,
                                 method = "POST",
                                 form = mapOf(
                                     "aid" to v.aid.toString(),
                                     "cid" to v.cid.toString(),
                                     "progress" to "15",
                                     "csrf" to account.csrf
-                                )
+                                ),
+                                referer = videoRef
                             )
                             if (hist.optInt("code", -1) == 0) {
                                 didWrite = true
@@ -344,6 +382,7 @@ object BiliExpClient {
                     } catch (e: Exception) {
                         log("error", "观看任务请求异常：${e.message}")
                     }
+                    delay(900L)
                 }
             }
         }
@@ -359,11 +398,12 @@ object BiliExpClient {
                     var usedIdx = -1
                     for ((idx, v) in sharePool.withIndex()) {
                         if (isCancelled()) break
+                        val videoRef = "https://www.bilibili.com/video/${v.bvid}/"
                         log("info", "正在执行分享任务：${v.bvid}")
                         try {
                             val res = requestJson(
                                 "$API_BASE/x/web-interface/share/add",
-                                account.cookie,
+                                effectiveCookie,
                                 method = "POST",
                                 form = mapOf(
                                     "aid" to v.aid.toString(),
@@ -373,7 +413,8 @@ object BiliExpClient {
                                     "source" to "web_normal",
                                     "ga" to "1",
                                     "csrf" to account.csrf
-                                )
+                                ),
+                                referer = videoRef
                             )
                             val c = res.optInt("code", -1)
                             if (c == 0) {
@@ -384,6 +425,7 @@ object BiliExpClient {
                             }
                             if (c == 71000) {
                                 log("warn", "${v.bvid} 今日已分享过，换下一个视频…")
+                                delay(700L)
                                 continue
                             }
                             log("error", "分享失败 ($c): ${res.optString("message")}")
@@ -394,8 +436,8 @@ object BiliExpClient {
                         }
                     }
                     if (shareCode0 && !isCancelled()) {
-                        delay(800L)
-                        var credited = runCatching { fetchStatus(account.cookie).reward.share }.getOrDefault(false)
+                        delay(900L)
+                        var credited = runCatching { fetchStatus(effectiveCookie).reward.share }.getOrDefault(false)
                         if (credited) {
                             log("success", "分享视频成功并确认到账 (+5 经验)。")
                         } else {
@@ -404,7 +446,7 @@ object BiliExpClient {
                             try {
                                 val r2 = requestJson(
                                     "$API_BASE/x/web-interface/share/add",
-                                    account.cookie,
+                                    effectiveCookie,
                                     method = "POST",
                                     form = mapOf(
                                         "aid" to fb.aid.toString(),
@@ -414,11 +456,12 @@ object BiliExpClient {
                                         "source" to "pc_client_normal",
                                         "ga" to "1",
                                         "csrf" to account.csrf
-                                    )
+                                    ),
+                                    referer = "https://www.bilibili.com/video/${fb.bvid}/"
                                 )
                                 if (r2.optInt("code", -1) == 0) {
-                                    delay(800L)
-                                    credited = runCatching { fetchStatus(account.cookie).reward.share }.getOrDefault(false)
+                                    delay(900L)
+                                    credited = runCatching { fetchStatus(effectiveCookie).reward.share }.getOrDefault(false)
                                 }
                             } catch (_: Exception) {
                             }
@@ -428,6 +471,10 @@ object BiliExpClient {
                                 log("warn", "分享接口返回成功，但 B 站 Web 风控暂未发放 +5 经验（属常见限制）。")
                             }
                         }
+                    }
+                    // Cooldown before starting coin tosses to avoid burst write risk control
+                    if (!isCancelled() && needCoins > 0) {
+                        delay(1200L)
                     }
                 }
             }
@@ -450,13 +497,16 @@ object BiliExpClient {
                             log("warn", "候选视频均为本人投稿，无法向自己投币。")
                         }
                         var stopAll = false
+                        var consecutive403 = 0
                         for (v in coinPool) {
                             if (remaining <= 0 || stopAll || isCancelled()) break
+                            val videoRef = "https://www.bilibili.com/video/${v.bvid}/"
                             var existing = 0
                             runCatching {
                                 val check = requestJson(
                                     "$API_BASE/x/web-interface/archive/coins?aid=${v.aid}",
-                                    account.cookie
+                                    effectiveCookie,
+                                    referer = videoRef
                                 )
                                 if (check.optInt("code", -1) == 0) {
                                     existing = check.optJSONObject("data")?.optInt("multiply", 0) ?: 0
@@ -466,14 +516,15 @@ object BiliExpClient {
                             val canGive = minOf(maxPerVideo - existing, remaining)
                             if (canGive <= 0) continue
 
+                            var skipThisVideo = false
                             for (step in 0 until canGive) {
-                                if (remaining <= 0 || stopAll || isCancelled()) break
+                                if (remaining <= 0 || stopAll || skipThisVideo || isCancelled()) break
                                 var retried = false
                                 while (!isCancelled()) {
                                     try {
                                         val res = requestJson(
                                             "$API_BASE/x/web-interface/coin/add",
-                                            account.cookie,
+                                            effectiveCookie,
                                             method = "POST",
                                             form = mapOf(
                                                 "aid" to v.aid.toString(),
@@ -481,7 +532,8 @@ object BiliExpClient {
                                                 "select_like" to if (cfg.coinWithLike) "1" else "0",
                                                 "cross_domain" to "true",
                                                 "csrf" to account.csrf
-                                            )
+                                            ),
+                                            referer = videoRef
                                         )
                                         val code = res.optInt("code", -1)
                                         when {
@@ -489,17 +541,20 @@ object BiliExpClient {
                                                 didWrite = true
                                                 coinsTossed++
                                                 remaining--
+                                                consecutive403 = 0
                                                 log("success", "向 ${v.bvid} 投币 1 枚成功 (+10 经验)。")
-                                                if (remaining > 0) delay(1200L)
+                                                if (remaining > 0) delay((1350L..1850L).random())
                                                 break
                                             }
                                             code == 34004 && !retried -> {
                                                 retried = true
-                                                log("warn", "投币触发频率限制 (34004)，等待 1.5 秒后重试…")
-                                                delay(1500L)
+                                                log("warn", "投币触发频率限制 (34004)，等待 1.8 秒后重试…")
+                                                delay(1800L)
                                             }
                                             code == 34005 -> {
                                                 log("warn", "${v.bvid} 已达投币上限，切换下一个视频。")
+                                                skipThisVideo = true
+                                                delay(800L)
                                                 break
                                             }
                                             code == -104 -> {
@@ -507,13 +562,29 @@ object BiliExpClient {
                                                 stopAll = true
                                                 break
                                             }
+                                            code == -403 -> {
+                                                consecutive403++
+                                                skipThisVideo = true
+                                                if (consecutive403 >= 5) {
+                                                    log("warn", "连续 5 个稿件触发 B 站风控 (-403)，暂停投币以避免频繁请求，稍后再试。")
+                                                    stopAll = true
+                                                } else {
+                                                    log("warn", "${v.bvid} 触发单稿件风控 (-403)，冷却 1.5 秒后换下一个视频…")
+                                                    delay(1500L)
+                                                }
+                                                break
+                                            }
                                             else -> {
-                                                log("warn", "向 ${v.bvid} 投币失败 ($code): ${res.optString("message")}")
+                                                log("warn", "向 ${v.bvid} 投币失败 ($code): ${res.optString("message")}，切换下一个。")
+                                                skipThisVideo = true
+                                                delay(1000L)
                                                 break
                                             }
                                         }
                                     } catch (e: Exception) {
                                         log("error", "投币请求异常 (${v.bvid}): ${e.message}")
+                                        skipThisVideo = true
+                                        delay(1000L)
                                         break
                                     }
                                 }
@@ -527,7 +598,7 @@ object BiliExpClient {
         if (didWrite && !isCancelled()) {
             delay(900L)
         }
-        val finalStatus = runCatching { fetchStatus(account.cookie) }.getOrDefault(initial)
+        val finalStatus = runCatching { fetchStatus(effectiveCookie) }.getOrDefault(initial)
         val summary = "今日 ${finalStatus.stats.todayExp}/65 EXP · 本次投币 $coinsTossed 枚 · 余币 ${"%.1f".format(finalStatus.money)}"
         log("info", "执行完成：$summary")
 
