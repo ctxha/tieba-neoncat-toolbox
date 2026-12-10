@@ -5,6 +5,7 @@ import com.tiebatoolbox.android.desk.core.TiebaClient
 import com.tiebatoolbox.android.sign.core.AccountVerifyResult
 import com.tiebatoolbox.android.sign.core.TiebaAccount
 import com.tiebatoolbox.android.sign.core.TiebaSignClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.io.IOException
@@ -23,9 +24,10 @@ private val TRAILING_URL_PUNCT = charArrayOf(
     '】', '）', ')', ']', '}', '。', '，', '！', '？', '；', '、', '"', '\'', '>', '》', '」', '』', ','
 )
 
+private val URL_EXTRACT_REGEX = Regex("""https?://[^\s<>，。；、！？】）》」』"']+""", RegexOption.IGNORE_CASE)
+
 private fun threadUri(input: String): URI? {
-    val matched = Regex("""https?://[^\s<>]+""", RegexOption.IGNORE_CASE)
-        .find(input.trim())?.value ?: return null
+    val matched = URL_EXTRACT_REGEX.find(input.trim())?.value ?: return null
     val cleaned = matched.trimEnd(*TRAILING_URL_PUNCT)
     val uri = runCatching { URI(cleaned) }.getOrNull() ?: return null
     val host = uri.host?.lowercase() ?: return null
@@ -34,13 +36,12 @@ private fun threadUri(input: String): URI? {
     return uri
 }
 
-internal fun linkedCommentId(input: String): Long? {
-    val uri = threadUri(input) ?: return null
-    val ids = uri.rawQuery.orEmpty().split('&')
-        .filter { it.substringBefore('=') in setOf("pid", "post_id") }
-    if (ids.isEmpty()) return uri.rawFragment?.toLongOrNull()?.takeIf { it > 0 }
-    val values = ids.mapNotNull { it.substringAfter('=', "").toLongOrNull()?.takeIf { id -> id > 0 } }.distinct()
-    return values.singleOrNull() ?: error("评论链接里的楼层编号无效或不唯一。")
+internal fun extractThreadIds(input: String): List<Long> {
+    if (input.isBlank()) return emptyList()
+    return URL_EXTRACT_REGEX.findAll(input)
+        .mapNotNull { m -> threadId(m.value) }
+        .distinct()
+        .toList()
 }
 
 internal fun threadId(input: String): Long? {
@@ -92,14 +93,14 @@ internal object ThreadApi {
     }
 
     suspend fun inspect(tid: Long): Target {
-        val raw = page(tid, 1)
+        val raw = page(tid, 1, reverse = false)
         return readTarget(tid, raw)
     }
 
-    private suspend fun page(tid: Long, number: Int) = TiebaClient.postProto(
+    private suspend fun page(tid: Long, number: Int, reverse: Boolean = false) = TiebaClient.postProto(
         "/c/f/pb/page",
         302001,
-        ProtoFields.threadPageRequest(tid, number)
+        ProtoFields.threadPageRequest(tid, number, reverse)
     )
 
     private fun isAuthor(post: ProtoFields, uid: Long): Boolean {
@@ -122,15 +123,25 @@ internal object ThreadApi {
         )
     }
 
+    internal fun extractLatestOwnFromPage(raw: ByteArray, t: Target, uid: Long, minTimeSec: Long): OwnComment? {
+        val response = ProtoFields(raw)
+        if (response.child(1).number(1) != 0L) return null
+        val posts = response.child(2).children(6).mapNotNull { ownComment(it, t, uid) }
+        if (posts.isEmpty()) return null
+        val recent = posts.filter { it.createdAt >= minTimeSec - 60L }
+        val pool = recent.ifEmpty { posts }
+        return pool.maxWithOrNull(compareBy<OwnComment> { it.floor }.thenBy { it.pid })
+    }
+
     suspend fun verifyOwn(t: Target, uid: Long, pid: Long): OwnComment {
         require(pid > 0)
         val raw = TiebaClient.postProto("/c/f/pb/floor", 302002, ProtoFields.floorRequest(t.tid, pid, false))
         val root = ProtoFields(raw)
-        check(root.child(1).number(1) == 0L) { root.child(1).text(2).ifBlank { "无法核实评论。" } }
+        check(root.child(1).number(1) == 0L) { root.child(1).text(2).ifBlank { "无法读取本人楼层。" } }
         val data = root.child(2)
         check(data.child(5).number(1) == t.tid && data.child(6).number(1) == t.fid) { "评论与指定帖子不符。" }
         return data.children(3).mapNotNull { ownComment(it, t, uid) }.singleOrNull { it.pid == pid }
-            ?: error("该楼层已删除、属于他人或无法核实作者。已停止。")
+            ?: error("本人楼层已不存在或已被系统删除。")
     }
 
     internal fun readTarget(tid: Long, raw: ByteArray): Target {
@@ -260,18 +271,88 @@ internal object ThreadApi {
             userAgent = DESKTOP_USER_AGENT
         )
         validate(res, "no")
-        return res.optJSONObject("data") ?: error("未收到评论回执，请打开帖子核对。")
+        return res.optJSONObject("data") ?: JSONObject()
     }
 
-    suspend fun createComment(a: TiebaAccount, t: Target, tbs: String): Long {
+    private suspend fun findLatestOwnViaUserPost(t: Target, uid: Long): OwnComment? {
+        return try {
+            val raw = TiebaClient.postProto("/c/u/feed/userpost", 303002, ProtoFields.userPostRequest(uid, 1, 20))
+            val root = ProtoFields(raw)
+            if (root.child(1).number(1) != 0L) return null
+            val candidatePids = ArrayList<Long>()
+            for (item in root.child(2).children(1)) {
+                if (item.number(2) != t.tid) continue
+                for (sub in item.children(8)) {
+                    val nested = sub.number(3) == 1L
+                    val pid = sub.number(4)
+                    if (!nested && pid > 0L) candidatePids.add(pid)
+                }
+            }
+            for (pid in candidatePids.distinct()) {
+                val verified = runCatching { verifyOwn(t, uid, pid) }.getOrNull()
+                if (verified != null) return verified
+            }
+            null
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun findLatestOwnFloor(t: Target, uid: Long, minTimeSec: Long): OwnComment? {
+        val delaysMs = longArrayOf(700L, 1400L, 2400L, 3500L)
+        for (waitMs in delaysMs) {
+            delay(waitMs)
+            // 1. Descending page 1 (newest floors first) — works even if user's profile posts are hidden
+            val descFound = try {
+                extractLatestOwnFromPage(page(t.tid, 1, reverse = true), t, uid, minTimeSec)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            }
+            if (descFound != null) return descFound
+
+            // 2. Ascending page 1 (handles tiny threads or servers ignoring r=1)
+            val ascFound = try {
+                extractLatestOwnFromPage(page(t.tid, 1, reverse = false), t, uid, minTimeSec)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            }
+            if (ascFound != null) return ascFound
+
+            // 3. Fallback to user's recent post feed (cmd=303002)
+            val feedFound = findLatestOwnViaUserPost(t, uid)
+            if (feedFound != null) return feedFound
+        }
+        return null
+    }
+
+    suspend fun createComment(a: TiebaAccount, t: Target, tbs: String, uid: Long): OwnComment {
+        val sentSec = System.currentTimeMillis() / 1000L
         val data = submit(a, t, tbs, listOf("floor_num" to "0"))
-        val ids = listOf(data.optLong("pid"), data.optLong("post_id")).filter { it > 0 }.distinct()
-        return ids.singleOrNull() ?: error("未收到唯一的新楼层编号，请打开帖子核对首条评论。")
+        val directPid = listOf(data.optLong("pid"), data.optLong("post_id")).firstOrNull { it > 0L }
+        if (directPid != null) {
+            delay(450L)
+            val verified = runCatching { verifyOwn(t, uid, directPid) }.getOrNull()
+            if (verified != null) return verified
+            val directFloor = data.optLong("floor", 0L).takeIf { it > 1L }
+                ?: data.optLong("floor_num", 0L).takeIf { it > 1L }
+            if (directFloor != null) {
+                return OwnComment(pid = directPid, floor = directFloor, uid = uid, tid = t.tid, fid = t.fid, createdAt = sentSec, content = "3")
+            }
+        }
+        // Tieba web /f/commit/post/add commonly returns no=0 without pid; auto-locate our new floor.
+        return findLatestOwnFloor(t, uid, sentSec)
+            ?: error("首条评论已提交，但暂未在帖内读取到本人楼层（可能被系统吞楼或延迟），稍后点「一键完成」可重试。")
     }
 
     suspend fun reply(a: TiebaAccount, t: Target, tbs: String, parent: OwnComment, uid: Long) {
         require(parent.uid == uid && uid > 0 && parent.tid == t.tid && parent.fid == t.fid && parent.pid > 0 && parent.floor > 1)
-        val data = submit(
+        submit(
             a,
             t,
             tbs,
@@ -282,40 +363,13 @@ internal object ThreadApi {
                 "tag" to "11"
             )
         )
-        val childId = listOf("spid", "sub_post_id", "pid", "post_id").mapNotNull {
-            data.optLong(it).takeIf { id -> id > 0 && id != parent.pid }
-        }.firstOrNull()
-        check(childId != null) {
-            "贴吧未返回新回复的编号，请回到帖子核对。"
-        }
-
-        // Tieba write-to-read replication can lag briefly; retry read-only verification before failing.
-        val verifyDelaysMs = longArrayOf(450L, 1000L, 1800L)
-        for (waitMs in verifyDelaysMs) {
-            delay(waitMs)
-            val confirmed = runCatching {
-                val raw = TiebaClient.postProto("/c/f/pb/floor", 302002, ProtoFields.floorRequest(t.tid, childId, true))
-                val root = ProtoFields(raw)
-                val result = root.child(2)
-                root.child(1).number(1) == 0L &&
-                    result.child(5).number(1) == t.tid &&
-                    result.child(6).number(1) == t.fid &&
-                    result.child(3).number(1) == parent.pid &&
-                    result.children(4).any { child ->
-                        val ids = listOf(child.number(4), child.child(7).number(2)).filter { it != 0L }
-                        child.number(1) == childId && ids.isNotEmpty() && ids.all { it == uid }
-                    }
-            }.getOrDefault(false)
-            if (confirmed) return
-        }
-        error("已提交，尚未在本人楼层下核实这条回复，请打开原评论确认。")
     }
 
     internal fun buildLikeParams(a: TiebaAccount, tid: Long, pid: Long, tbs: String): List<Pair<String, String>> {
         val base = listOf(
             "BDUSS" to a.bduss,
             "_client_type" to "2",
-            "_client_version" to "12.64.1.1",
+            "_client_version" to "22.5.1.0",
             "agree_type" to "2",
             "obj_type" to "1",
             "op_type" to "0",

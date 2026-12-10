@@ -91,14 +91,14 @@ internal class ProtoFields(raw: ByteArray) {
             return out.toByteArray()
         }
 
-        fun threadPageRequest(tid: Long, page: Int = 1): ByteArray {
+        fun threadPageRequest(tid: Long, page: Int = 1, reverse: Boolean = false): ByteArray {
             val common = buildMessage {
                 writeInt(it, 1, 2L)
                 writeBytes(it, 2, "12.64.1.1".toByteArray(Charsets.US_ASCII))
             }
             val data = buildMessage {
                 writeInt(it, 4, tid)
-                writeInt(it, 6, 0L) // ascending floor order
+                writeInt(it, 6, if (reverse) 1L else 0L) // 0 = ascending, 1 = descending (newest first)
                 writeInt(it, 13, 30L)
                 writeInt(it, 18, page.toLong())
                 writeBytes(it, 25, common)

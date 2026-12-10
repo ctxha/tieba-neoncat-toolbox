@@ -1,15 +1,20 @@
 package com.tiebatoolbox.android.experience
 
 import android.content.Context
+import com.tiebatoolbox.android.sign.core.AccountVerifyResult
 import com.tiebatoolbox.android.sign.core.TiebaAccount
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.coroutines.coroutineContext
 
-internal enum class Step { READY, REPLY_PENDING, REPLIED, LIKE_PENDING, FINISHED }
+internal enum class Step { READY, REPLIED, FINISHED }
 
 internal data class Record(
     val day: String,
@@ -19,46 +24,46 @@ internal data class Record(
     val floor: Long = 0,
     val sentAt: Long = 0,
     val parentPid: Long = 0,
-    val completed: Int = 0
+    val completed: Int = 0,
+    val liked: Boolean = false
 )
 
-internal const val REPLY_COUNT = 4
-private const val RECOVERY_CLOCK_SKEW_BEFORE_SEC = 15L
-private const val RECOVERY_WINDOW_AFTER_SEC = 180L
+internal data class SavedExpThread(
+    val tid: Long,
+    val forum: String = "",
+    val title: String = "",
+    val lastMessage: String = ""
+)
 
-internal fun reconcileRecord(r: Record, observed: Boolean): Record = when (r.step) {
-    Step.REPLY_PENDING -> {
-        check(!observed || r.parentPid > 0) { "请先核实首条评论的楼层编号。" }
-        val count = r.completed + if (observed) 1 else 0
-        r.copy(completed = count, step = if (count == REPLY_COUNT) Step.REPLIED else Step.READY)
+internal data class BatchSummary(
+    val total: Int,
+    val succeeded: Int,
+    val alreadyDone: Int,
+    val failed: Int,
+    val stoppedEarlyReason: String? = null
+) {
+    fun formatText(): String = buildString {
+        if (!stoppedEarlyReason.isNullOrBlank()) {
+            append("批量任务已提前暂停：").append(stoppedEarlyReason).append("（")
+        } else {
+            append("一键任务结束（")
+        }
+        append("本次完成 ").append(succeeded).append(" 帖")
+        if (alreadyDone > 0) append("，今日已完成 ").append(alreadyDone).append(" 帖")
+        if (failed > 0) append("，失败 ").append(failed).append(" 帖")
+        append("）。")
     }
-    Step.LIKE_PENDING -> r.copy(step = if (observed) Step.FINISHED else Step.REPLIED)
-    else -> error("当前无需手动核对。")
 }
 
-internal fun checkRecovery(r: Record, t: Target, uid: Long, c: OwnComment) {
-    val sentSecond = r.sentAt / 1000
-    val lowerBound = (sentSecond - RECOVERY_CLOCK_SKEW_BEFORE_SEC).coerceAtLeast(0L)
-    val upperBound = sentSecond + RECOVERY_WINDOW_AFTER_SEC
-    check(
-        r.step == Step.REPLY_PENDING &&
-            r.completed == 0 &&
-            r.parentPid == 0L &&
-            c.uid == uid &&
-            c.tid == t.tid &&
-            c.fid == t.fid &&
-            c.floor > 1 &&
-            c.pid > 0 &&
-            c.pid != r.pid &&
-            c.content.trim() == "3" &&
-            c.createdAt in lowerBound..upperBound
-    ) {
-        "该楼层与本次首条评论的账号、内容或发送时间不匹配。"
-    }
+internal const val REPLY_COUNT = 4
+
+internal fun isBlockingBatchError(message: String?): Boolean {
+    val m = message.orEmpty()
+    return listOf("安全验证", "验证码", "已失效", "重新登录", "HTTP 401", "HTTP 403").any { m.contains(it) }
 }
 
 internal interface Actions {
-    suspend fun createComment(): Long
+    suspend fun createComment(): OwnComment
     suspend fun score(): Long?
     suspend fun verifyParent(pid: Long): OwnComment
     suspend fun reply(parent: OwnComment)
@@ -79,9 +84,10 @@ internal suspend fun execute(
         save(next)
         record = next
     }
-    check(record.step != Step.REPLY_PENDING && record.step != Step.LIKE_PENDING) { "上次操作结果待核对。" }
     require(interval in 1..3600 && initial.completed in 0..REPLY_COUNT)
     require(uid > 0)
+
+    var cachedParent: OwnComment? = null
 
     while (record.step == Step.READY) {
         check(record.completed < REPLY_COUNT)
@@ -93,7 +99,7 @@ internal suspend fun execute(
                 var leftMs = remainMs
                 while (leftMs > 0L) {
                     val sec = ((leftMs + 999L) / 1000L).coerceAtLeast(1L)
-                    onStatus("防频控等待中：${sec} 秒后发送第 $nextIndex / $REPLY_COUNT 条回复…")
+                    onStatus("等待 ${sec}s 后发送第 $nextIndex / $REPLY_COUNT 条回复…")
                     val slice = minOf(leftMs, 1000L)
                     delay(slice)
                     leftMs -= slice
@@ -101,27 +107,35 @@ internal suspend fun execute(
             }
         }
         if (record.completed == 0) {
-            check(record.parentPid == 0L)
             onStatus("正在读取目标吧初始经验…")
             val before = actions.score()
-            onStatus("正在发表第 1 / $REPLY_COUNT 条评论「3」…")
+            onStatus("正在发表第 1 / $REPLY_COUNT 条评论「3」并自动定位本人楼层…")
+            val created = actions.createComment()
+            check(
+                created.uid == uid &&
+                    created.pid > 0 &&
+                    created.tid == preview.tid &&
+                    created.fid == preview.fid &&
+                    created.floor > 1
+            ) { "未能定位本人新发楼层，请稍后重试。" }
+            cachedParent = created
             checkpoint(
                 record.copy(
-                    step = Step.REPLY_PENDING,
+                    step = Step.READY,
                     baseline = before,
-                    pid = preview.firstPid,
-                    floor = preview.floor,
+                    pid = created.pid,
+                    floor = created.floor,
+                    parentPid = created.pid,
+                    completed = 1,
                     sentAt = System.currentTimeMillis()
                 )
             )
-            val newPid = actions.createComment()
-            check(newPid > 0 && newPid != preview.firstPid) { "首条评论的回执无效，请到原帖核对。" }
-            checkpoint(reconcileRecord(record.copy(parentPid = newPid), true))
         } else {
-            check(record.parentPid > 0) { "缺少本轮新评论编号，已暂停。" }
+            check(record.parentPid > 0) { "缺少本轮新评论编号，请重置后重试。" }
             val nextIndex = record.completed + 1
-            onStatus("正在核实本人楼层并发送第 $nextIndex / $REPLY_COUNT 条楼中楼「3」…")
-            val parent = actions.verifyParent(record.parentPid)
+            onStatus("正在发送第 $nextIndex / $REPLY_COUNT 条楼中楼「3」…")
+            val parent = cachedParent?.takeIf { it.pid == record.parentPid }
+                ?: actions.verifyParent(record.parentPid).also { cachedParent = it }
             check(
                 parent.uid == uid &&
                     parent.pid == record.parentPid &&
@@ -129,59 +143,193 @@ internal suspend fun execute(
                     parent.fid == preview.fid &&
                     parent.floor > 1
             ) { "无法确认本轮新评论的作者或位置。" }
-            checkpoint(record.copy(step = Step.REPLY_PENDING, sentAt = System.currentTimeMillis()))
             actions.reply(parent)
-            checkpoint(reconcileRecord(record, true))
+            val nextCompleted = record.completed + 1
+            checkpoint(
+                record.copy(
+                    completed = nextCompleted,
+                    step = if (nextCompleted >= REPLY_COUNT) Step.REPLIED else Step.READY,
+                    sentAt = System.currentTimeMillis()
+                )
+            )
         }
     }
 
     if (record.step == Step.REPLIED) {
-        check(record.parentPid > 0) { "缺少本轮本人新评论编号，已暂停。" }
-        onStatus("4 条回复已完成，正在核实本人新楼层准备点赞…")
-        val ownFloor = actions.verifyParent(record.parentPid)
-        check(
-            ownFloor.uid == uid &&
-                ownFloor.pid == record.parentPid &&
-                ownFloor.tid == preview.tid &&
-                ownFloor.fid == preview.fid &&
-                ownFloor.floor > 1
-        ) { "无法确认本人新评论的楼层状态，任务已暂停。" }
-        onStatus("正在给本人第 ${ownFloor.floor} 楼新评论点赞…")
-        checkpoint(
-            record.copy(
-                step = Step.LIKE_PENDING,
-                pid = ownFloor.pid,
-                floor = ownFloor.floor,
-                sentAt = System.currentTimeMillis()
+        check(record.parentPid > 0) { "缺少本轮本人新评论编号，无法点赞。" }
+        if (!record.liked) {
+            val ownFloor = cachedParent?.takeIf { it.pid == record.parentPid }
+                ?: actions.verifyParent(record.parentPid).also { cachedParent = it }
+            check(
+                ownFloor.uid == uid &&
+                    ownFloor.pid == record.parentPid &&
+                    ownFloor.tid == preview.tid &&
+                    ownFloor.fid == preview.fid &&
+                    ownFloor.floor > 1
+            ) { "本人新评论楼层状态异常，无法点赞。" }
+            onStatus("正在给自己第 ${ownFloor.floor} 楼的评论点赞（仅 1 次）…")
+            actions.like(ownFloor.pid)
+            checkpoint(
+                record.copy(
+                    step = Step.FINISHED,
+                    pid = ownFloor.pid,
+                    floor = ownFloor.floor,
+                    liked = true,
+                    sentAt = System.currentTimeMillis()
+                )
             )
-        )
-        actions.like(ownFloor.pid)
-        checkpoint(record.copy(step = Step.FINISHED))
+        } else {
+            checkpoint(record.copy(step = Step.FINISHED))
+        }
     }
 
     onStatus("正在复核目标吧经验变化…")
     val after = actions.score()
     val before = record.baseline
     return if (before != null && after != null && after > before) {
-        "已完成。本吧经验从 $before 增至 $after（+${after - before}）。"
+        "已完成 · 本吧经验 $before → $after（+${after - before}）"
     } else {
-        "已完成回复与点赞。" + when {
-            after == null || before == null -> "贴吧未提供可比的经验值（可能未关注该吧或同步延迟），到账待核对。"
-            else -> "当前本吧经验为 $after，暂未观察到增加（贴吧经验结算可能存在延迟）。"
+        "已完成回复与点赞" + when {
+            after == null || before == null -> "（经验暂不可读，到账待核对）"
+            else -> "（当前经验 $after，暂未观察到增加）"
         }
     }
+}
+
+internal suspend fun executeBatch(
+    tids: List<Long>,
+    interval: Int,
+    readRecord: (Long) -> Record,
+    onThreadStart: (index: Int, total: Int, tid: Long) -> Unit = { _, _, _ -> },
+    onWaitBetweenThreads: (index: Int, total: Int, tid: Long, remainSec: Long) -> Unit = { _, _, _, _ -> },
+    runSingle: suspend (tid: Long) -> String,
+    onThreadResult: (tid: Long, ok: Boolean, message: String) -> Unit = { _, _, _ -> }
+): BatchSummary {
+    var succeeded = 0
+    var alreadyDone = 0
+    var failed = 0
+    var stoppedReason: String? = null
+    var performedMutation = false
+
+    val total = tids.size
+    for ((idx, tid) in tids.withIndex()) {
+        coroutineContext.ensureActive()
+        val rec = readRecord(tid)
+        if (rec.step == Step.FINISHED) {
+            alreadyDone++
+            continue
+        }
+
+        if (performedMutation && interval > 0) {
+            var leftMs = interval * 1000L
+            while (leftMs > 0L) {
+                coroutineContext.ensureActive()
+                val sec = ((leftMs + 999L) / 1000L).coerceAtLeast(1L)
+                onWaitBetweenThreads(idx + 1, total, tid, sec)
+                val slice = minOf(leftMs, 1000L)
+                delay(slice)
+                leftMs -= slice
+            }
+        }
+
+        onThreadStart(idx + 1, total, tid)
+        performedMutation = true
+        try {
+            val summary = runSingle(tid)
+            succeeded++
+            onThreadResult(tid, true, summary)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            failed++
+            val msg = e.message ?: "执行失败，请检查网络后再试。"
+            onThreadResult(tid, false, msg)
+            if (isBlockingBatchError(msg)) {
+                stoppedReason = msg
+                break
+            }
+        }
+    }
+
+    return BatchSummary(
+        total = total,
+        succeeded = succeeded,
+        alreadyDone = alreadyDone,
+        failed = failed,
+        stoppedEarlyReason = stoppedReason
+    )
 }
 
 internal class ExperienceTask(context: Context) {
     private val prefs = context.getSharedPreferences("thread_experience_one_plus_three_v3", Context.MODE_PRIVATE)
     private val previous = context.getSharedPreferences("thread_experience_nested_v2", Context.MODE_PRIVATE)
+    private val configPrefs = context.getSharedPreferences("thread_experience_saved_list_v1", Context.MODE_PRIVATE)
 
     fun today(): String = LocalDate.now(ZoneId.of("Asia/Shanghai")).toString()
+
+    fun loadSavedThreads(): List<SavedExpThread> {
+        val raw = configPrefs.getString(KEY_THREADS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<SavedExpThread>(arr.length())
+            val seen = LinkedHashSet<Long>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val tid = obj.optLong("tid", 0L)
+                if (tid <= 0L || !seen.add(tid)) continue
+                list.add(
+                    SavedExpThread(
+                        tid = tid,
+                        forum = obj.optString("forum", ""),
+                        title = obj.optString("title", ""),
+                        lastMessage = obj.optString("lastMessage", "")
+                    )
+                )
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveThreads(threads: List<SavedExpThread>) {
+        val arr = JSONArray()
+        for (item in threads) {
+            arr.put(
+                JSONObject()
+                    .put("tid", item.tid)
+                    .put("forum", item.forum)
+                    .put("title", item.title)
+                    .put("lastMessage", item.lastMessage)
+            )
+        }
+        configPrefs.edit().putString(KEY_THREADS, arr.toString()).apply()
+    }
+
+    fun loadInterval(): Int = configPrefs.getInt(KEY_INTERVAL, 15).coerceIn(1, 3600)
+
+    fun saveInterval(seconds: Int) {
+        configPrefs.edit().putInt(KEY_INTERVAL, seconds.coerceIn(1, 3600)).apply()
+    }
+
+    fun loadCachedUid(accountId: String): Long = configPrefs.getLong("uid_$accountId", 0L)
+
+    fun saveCachedUid(accountId: String, uid: Long) {
+        if (uid > 0L) configPrefs.edit().putLong("uid_$accountId", uid).apply()
+    }
 
     private fun parseRecord(raw: String): Record? = runCatching {
         val json = JSONObject(raw)
         val day = json.optString("day", "").ifBlank { today() }
-        val step = Step.valueOf(json.optString("step", Step.READY.name))
+        val rawStep = json.optString("step", Step.READY.name)
+        val parentPid = json.optLong("parentPid", 0L)
+        val completed = json.optInt("completed", 0).coerceIn(0, REPLY_COUNT)
+        // Migrate any legacy REPLY_PENDING / LIKE_PENDING records smoothly without blocking the user
+        val step = when (rawStep) {
+            Step.FINISHED.name -> Step.FINISHED
+            Step.REPLIED.name, "LIKE_PENDING" -> if (parentPid > 0L) Step.REPLIED else Step.READY
+            else -> Step.READY
+        }
+        val safeCompleted = if (step == Step.READY && parentPid == 0L) 0 else completed
+        val liked = json.optBoolean("liked", step == Step.FINISHED)
         val baseline = json.optString("baseline", "").toLongOrNull()
         Record(
             day = day,
@@ -190,8 +338,9 @@ internal class ExperienceTask(context: Context) {
             pid = json.optLong("pid", 0L),
             floor = json.optLong("floor", 0L),
             sentAt = json.optLong("sentAt", 0L),
-            parentPid = json.optLong("parentPid", 0L),
-            completed = json.optInt("completed", 0).coerceIn(0, REPLY_COUNT)
+            parentPid = parentPid,
+            completed = safeCompleted,
+            liked = liked
         )
     }.getOrNull()
 
@@ -216,74 +365,47 @@ internal class ExperienceTask(context: Context) {
             .put("sentAt", r.sentAt)
             .put("parentPid", r.parentPid)
             .put("completed", r.completed)
+            .put("liked", r.liked)
         check(prefs.edit().putString(key, json.toString()).commit()) { "本地进度保存失败，已暂停。" }
     }
 
-    fun progress(uid: Long, t: Target): Record = read("$uid/${t.tid}")
+    fun progress(uid: Long, tid: Long): Record = if (uid > 0L && tid > 0L) read("$uid/$tid") else Record(today())
 
     suspend fun reset(uid: Long, tid: Long): Record = lock.withLock {
-        val key = "$uid/$tid"
-        prefs.edit().remove(key).commit()
-        previous.edit().remove(key).commit()
+        if (uid > 0L && tid > 0L) {
+            val key = "$uid/$tid"
+            prefs.edit().remove(key).commit()
+            previous.edit().remove(key).commit()
+        }
         Record(today())
     }
 
-    suspend fun reconcile(
-        uid: Long,
-        t: Target,
-        expected: Step,
-        observed: Boolean,
-        recoveryLink: String
-    ): Record = lock.withLock {
-        val key = "$uid/${t.tid}"
-        val r = read(key)
-        check(r.step == expected) { "进度已变化，请重新查看。" }
-        val recovered = if (r.step == Step.REPLY_PENDING && r.completed == 0 && observed) {
-            check(threadId(recoveryLink) == t.tid) { "请粘贴本次新评论的完整楼层链接。" }
-            val pid = linkedCommentId(recoveryLink) ?: error("链接中没有评论编号。")
-            val comment = ThreadApi.verifyOwn(t, uid, pid)
-            checkRecovery(r, t, uid, comment)
-            r.copy(parentPid = pid)
-        } else {
-            r
-        }
-        val next = reconcileRecord(recovered, observed)
-        save(key, next)
-        next
-    }
-
-    suspend fun run(
+    suspend fun runForThread(
         a: TiebaAccount,
-        expectedUid: Long,
-        t: Target,
-        expectedStep: Step,
+        session: AccountVerifyResult,
+        tid: Long,
         interval: Int,
+        onTargetLoaded: (Target) -> Unit,
         onStatus: (String) -> Unit,
         onProgress: (Record) -> Unit
     ): String = lock.withLock {
-        onStatus("正在校验贴吧账号会话…")
-        val session = ThreadApi.session(a)
         val uid = session.uid
-        check(uid == expectedUid) { "绑定账号已变化，请重新预览帖子。" }
-        val key = "$uid/${t.tid}"
+        val key = "$uid/$tid"
         val r = read(key)
-        check(r.step == expectedStep) { "任务进度或日期已变化，请核对后重新手动启动。" }
-        if (r.step == Step.READY) {
-            onStatus("正在复核目标帖子状态…")
-            val fresh = ThreadApi.inspect(t.tid)
-            check(fresh.fid == t.fid) { "帖子状态已变化，请重新预览并确认。" }
-        }
+        onStatus("正在读取帖子 $tid 信息…")
+        val target = ThreadApi.inspect(tid)
+        onTargetLoaded(target)
         execute(
             initial = r,
-            preview = t,
+            preview = target,
             uid = uid,
             interval = interval,
             actions = object : Actions {
-                override suspend fun createComment() = ThreadApi.createComment(a, t, session.tbs)
-                override suspend fun score() = ThreadApi.score(a, uid, t.fid)
-                override suspend fun verifyParent(pid: Long) = ThreadApi.verifyOwn(t, uid, pid)
-                override suspend fun reply(parent: OwnComment) = ThreadApi.reply(a, t, session.tbs, parent, uid)
-                override suspend fun like(pid: Long) = ThreadApi.like(a, t.tid, pid, session.tbs)
+                override suspend fun createComment() = ThreadApi.createComment(a, target, session.tbs, uid)
+                override suspend fun score() = ThreadApi.score(a, uid, target.fid)
+                override suspend fun verifyParent(pid: Long) = ThreadApi.verifyOwn(target, uid, pid)
+                override suspend fun reply(parent: OwnComment) = ThreadApi.reply(a, target, session.tbs, parent, uid)
+                override suspend fun like(pid: Long) = ThreadApi.like(a, target.tid, pid, session.tbs)
             },
             onStatus = onStatus
         ) { next ->
@@ -293,6 +415,8 @@ internal class ExperienceTask(context: Context) {
     }
 
     companion object {
+        private const val KEY_THREADS = "saved_threads_json"
+        private const val KEY_INTERVAL = "interval_seconds"
         private val lock = Mutex()
     }
 }

@@ -7,7 +7,6 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,24 +21,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -57,9 +56,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,8 +71,6 @@ import com.tiebatoolbox.android.desk.ui.NeonColors
 import com.tiebatoolbox.android.sign.core.TiebaAccount
 import com.tiebatoolbox.android.theme.FrostedBar
 import com.tiebatoolbox.android.theme.FrostedCard
-import java.text.DateFormat
-import java.util.Date
 
 @Composable
 fun ExperienceScreen(
@@ -88,7 +82,6 @@ fun ExperienceScreen(
 ) {
     val state by vm.state.collectAsState()
     val context = LocalContext.current
-    var showResetConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(account?.id, account?.bduss) {
         vm.syncAccount(account)
@@ -98,7 +91,11 @@ fun ExperienceScreen(
         modifier = modifier,
         containerColor = Color.Transparent,
         topBar = {
-            ExperienceHeaderBar(onOpenTheme = onOpenThemeSettings)
+            ExperienceHeaderBar(
+                finishedCount = state.finishedCount,
+                totalCount = state.threads.size,
+                onOpenTheme = onOpenThemeSettings
+            )
         }
     ) { innerPadding ->
         LazyColumn(
@@ -118,29 +115,15 @@ fun ExperienceScreen(
             }
 
             item(key = "exp-input") {
-                ExperienceInputCard(
+                ExperienceOneClickCard(
                     state = state,
                     accountBound = account != null,
                     onInputChange = vm::updateInput,
+                    onAddLinks = { vm.addLinksFromInput() },
                     onIntervalChange = vm::updateInterval,
-                    onPreview = { vm.loadTarget(account) }
+                    onRunAll = { vm.runAll(account) },
+                    onStop = vm::stopRunning
                 )
-            }
-
-            state.target?.let { target ->
-                item(key = "exp-target") {
-                    ExperienceTargetCard(
-                        target = target,
-                        state = state,
-                        onOpenPost = { pid -> openTiebaThread(context, target.tid, pid) },
-                        onAllowedChange = vm::setAllowed,
-                        onRecoveryLinkChange = vm::updateRecoveryLink,
-                        onReconcile = vm::reconcile,
-                        onStartOrContinue = { vm.startOrContinue(account) },
-                        onStop = vm::stopRunning,
-                        onRequestReset = { showResetConfirm = true }
-                    )
-                }
             }
 
             if (state.isBusy || state.statusText.isNotEmpty()) {
@@ -149,45 +132,65 @@ fun ExperienceScreen(
                 }
             }
 
+            if (state.threads.isNotEmpty()) {
+                item(key = "exp-list-header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "已保存帖子（今日完成 ${state.finishedCount} / ${state.threads.size}）",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = NeonColors.InkSoft
+                        )
+                        if (!state.isBusy) {
+                            TextButton(
+                                onClick = vm::clearAllThreads,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteSweep,
+                                    contentDescription = null,
+                                    tint = NeonColors.Muted,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("清空列表", fontSize = 11.5.sp, color = NeonColors.Muted)
+                            }
+                        }
+                    }
+                }
+
+                items(items = state.threads, key = { it.tid }) { item ->
+                    ExperienceThreadCard(
+                        item = item,
+                        busy = state.isBusy,
+                        accountBound = account != null,
+                        onRunSingle = { vm.runSingleThread(account, item.tid) },
+                        onOpenPost = { pid -> openTiebaThread(context, item.tid, pid) },
+                        onReset = { vm.resetThread(account, item.tid) },
+                        onRemove = { vm.removeThread(item.tid) }
+                    )
+                }
+            }
+
             item(key = "exp-bottom-spacer") {
                 Spacer(modifier = Modifier.height(6.dp))
             }
         }
     }
-
-    if (showResetConfirm) {
-        AlertDialog(
-            onDismissRequest = { showResetConfirm = false },
-            containerColor = NeonColors.SurfaceSolid,
-            title = { Text("重置本帖进度", fontWeight = FontWeight.Bold, color = NeonColors.Ink) },
-            text = {
-                Text(
-                    "确定要清除本账号在该帖的本地进度记录吗？（仅清除本地断点，不会删除已发出的贴吧回复；若楼层已被吞或跨天未完成，重置后可重新开始）",
-                    color = NeonColors.InkSoft,
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showResetConfirm = false
-                        vm.resetProgress()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = NeonColors.Rose)
-                ) { Text("确认重置") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showResetConfirm = false }) {
-                    Text("取消", color = NeonColors.Muted)
-                }
-            }
-        )
-    }
 }
 
 @Composable
-private fun ExperienceHeaderBar(onOpenTheme: () -> Unit) {
+private fun ExperienceHeaderBar(
+    finishedCount: Int,
+    totalCount: Int,
+    onOpenTheme: () -> Unit
+) {
     FrostedBar {
         Column(modifier = Modifier.statusBarsPadding()) {
             Row(
@@ -229,7 +232,7 @@ private fun ExperienceHeaderBar(onOpenTheme: () -> Unit) {
                             border = BorderStroke(1.dp, NeonColors.AmberBorder)
                         ) {
                             Text(
-                                text = "1+3+赞",
+                                text = if (totalCount > 0) "多帖 $finishedCount/$totalCount" else "多帖一键",
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = NeonColors.Amber,
@@ -238,7 +241,7 @@ private fun ExperienceHeaderBar(onOpenTheme: () -> Unit) {
                         }
                     }
                     Text(
-                        text = "吧务指定经验帖 · 1 条新楼层 + 3 条楼中楼 + 点赞本人楼层",
+                        text = "1 楼层 + 3 楼中楼 + 给自己评论赞 1 次 · 自动保存多帖",
                         fontSize = 11.5.sp,
                         color = NeonColors.Muted,
                         maxLines = 1,
@@ -272,7 +275,7 @@ private fun ExperienceAccountCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -285,7 +288,7 @@ private fun ExperienceAccountCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = if (account != null) {
-                        "当前绑定账号 · ${verifiedName.ifBlank { account.displayName }}"
+                        "当前账号 · ${verifiedName.ifBlank { account.displayName }}"
                     } else {
                         "尚未绑定贴吧账号"
                     },
@@ -297,9 +300,9 @@ private fun ExperienceAccountCard(
                 )
                 Text(
                     text = when {
-                        account == null -> "复用「贴吧签到」的本地账号凭证，请先前往绑定"
-                        uid > 0L -> "已校验会话 · UID $uid"
-                        else -> "复用「贴吧签到」当前选中的账号，预览帖子时自动核验会话"
+                        account == null -> "复用「贴吧签到」的本地账号，请先前往绑定"
+                        uid > 0L -> "UID $uid · 已就绪"
+                        else -> "复用「贴吧签到」当前选中的账号"
                     },
                     fontSize = 11.5.sp,
                     color = NeonColors.Muted
@@ -321,13 +324,18 @@ private fun ExperienceAccountCard(
 }
 
 @Composable
-private fun ExperienceInputCard(
+private fun ExperienceOneClickCard(
     state: ExperienceUiState,
     accountBound: Boolean,
     onInputChange: (String) -> Unit,
+    onAddLinks: () -> Unit,
     onIntervalChange: (String) -> Unit,
-    onPreview: () -> Unit
+    onRunAll: () -> Unit,
+    onStop: () -> Unit
 ) {
+    val parsedCount = state.parsedInputTids.size
+    val totalRunnable = state.totalRunnableCount
+
     FrostedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp)
@@ -338,28 +346,54 @@ private fun ExperienceInputCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "目标帖子与间隔设置",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                color = NeonColors.Ink
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "帖子链接（支持一次粘贴多条自动保存）",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = NeonColors.Ink
+                )
+                if (parsedCount > 0 && !state.isBusy) {
+                    TextButton(
+                        onClick = onAddLinks,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkAdd,
+                            contentDescription = null,
+                            tint = NeonColors.BrandText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("保存链接（$parsedCount）", fontSize = 12.sp, color = NeonColors.BrandText)
+                    }
+                }
+            }
 
             OutlinedTextField(
                 value = state.input,
                 onValueChange = onInputChange,
                 enabled = !state.isBusy,
-                label = { Text("吧务指定的帖子链接或分享文案", fontSize = 12.5.sp) },
-                placeholder = { Text("如 https://tieba.baidu.com/p/123456", fontSize = 12.5.sp) },
+                placeholder = {
+                    Text(
+                        "粘贴 1 条或多条贴吧帖子链接（换行或空格分隔），下次打开直接一键完成",
+                        fontSize = 12.sp
+                    )
+                },
                 modifier = Modifier.fillMaxWidth(),
-                maxLines = 3,
+                minLines = 2,
+                maxLines = 4,
                 shape = RoundedCornerShape(12.dp),
                 colors = expTextFieldColors()
             )
 
-            if (state.input.isNotBlank() && state.parsedTid == null) {
+            if (state.input.isNotBlank() && parsedCount == 0) {
                 Text(
-                    text = "未识别到有效的贴吧帖子链接（支持 tieba.baidu.com/p/...、jump2.bdimg.com/p/... 等）。",
+                    text = "暂未识别到有效贴吧链接（支持 tieba.baidu.com/p/...、jump2.bdimg.com/p/...）。",
                     fontSize = 11.5.sp,
                     color = NeonColors.Rose
                 )
@@ -375,35 +409,36 @@ private fun ExperienceInputCard(
                     onValueChange = onIntervalChange,
                     enabled = !state.isBusy,
                     singleLine = true,
-                    label = { Text("回复间隔（秒）", fontSize = 12.sp) },
+                    label = { Text("间隔(秒)", fontSize = 11.5.sp) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.width(136.dp),
+                    modifier = Modifier.width(96.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = expTextFieldColors()
                 )
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("快捷间隔（防频控建议 ≥15 秒）", fontSize = 11.sp, color = NeonColors.Muted)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (sec in listOf(10, 15, 20, 30)) {
-                            val selected = state.interval == sec.toString()
-                            FilterChip(
-                                selected = selected,
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    for (sec in listOf(10, 15, 20, 30)) {
+                        val selected = state.interval == sec.toString()
+                        FilterChip(
+                            selected = selected,
+                            enabled = !state.isBusy,
+                            onClick = { onIntervalChange(sec.toString()) },
+                            label = { Text("${sec}s", fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = NeonColors.AmberTint,
+                                selectedLabelColor = NeonColors.Amber,
+                                labelColor = NeonColors.InkSoft
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
                                 enabled = !state.isBusy,
-                                onClick = { onIntervalChange(sec.toString()) },
-                                label = { Text("${sec}s", fontSize = 11.5.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = NeonColors.AmberTint,
-                                    selectedLabelColor = NeonColors.Amber,
-                                    labelColor = NeonColors.InkSoft
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = !state.isBusy,
-                                    selected = selected,
-                                    borderColor = NeonColors.Border,
-                                    selectedBorderColor = NeonColors.AmberBorder
-                                )
+                                selected = selected,
+                                borderColor = NeonColors.Border,
+                                selectedBorderColor = NeonColors.AmberBorder
                             )
-                        }
+                        )
                     }
                 }
             }
@@ -416,351 +451,202 @@ private fun ExperienceInputCard(
                 )
             }
 
-            Button(
-                onClick = onPreview,
-                enabled = !state.isBusy && accountBound && state.parsedTid != null,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = NeonColors.Brand,
-                    contentColor = Color.White
-                )
-            ) {
-                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("解析并预览帖子", fontWeight = FontWeight.SemiBold)
+            if (state.isRunningTask) {
+                Button(
+                    onClick = onStop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonColors.Rose,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("停止执行", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
+            } else {
+                Button(
+                    onClick = onRunAll,
+                    enabled = !state.isBusy && accountBound && totalRunnable > 0 && state.parsedInterval != null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonColors.Brand,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = when {
+                            totalRunnable > 1 -> "一键完成全部（$totalRunnable 帖）"
+                            totalRunnable == 1 -> "一键完成（1 帖）"
+                            else -> "一键完成"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ExperienceTargetCard(
-    target: Target,
-    state: ExperienceUiState,
+private fun ExperienceThreadCard(
+    item: ExpThreadItem,
+    busy: Boolean,
+    accountBound: Boolean,
+    onRunSingle: () -> Unit,
     onOpenPost: (Long) -> Unit,
-    onAllowedChange: (Boolean) -> Unit,
-    onRecoveryLinkChange: (String) -> Unit,
-    onReconcile: (Boolean) -> Unit,
-    onStartOrContinue: () -> Unit,
-    onStop: () -> Unit,
-    onRequestReset: () -> Unit
+    onReset: () -> Unit,
+    onRemove: () -> Unit
 ) {
-    val rec = state.record
-    val step = state.step
-    val completed = state.completed
+    val step = item.step
+    val completed = item.completed
     val hasProgress = completed > 0 || step != Step.READY
+    val badgeLabel = when {
+        item.isRunning -> "执行中"
+        step == Step.FINISHED -> "今日已完成"
+        step == Step.REPLIED -> "待自赞"
+        completed > 0 -> "进度 $completed/$REPLY_COUNT"
+        else -> "待执行"
+    }
+    val badgeColor = when {
+        item.isRunning -> NeonColors.BrandText
+        step == Step.FINISHED -> NeonColors.Emerald
+        completed > 0 || step == Step.REPLIED -> NeonColors.Amber
+        else -> NeonColors.Muted
+    }
 
     FrostedCard(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp)
+        shape = RoundedCornerShape(14.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 13.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = target.title.ifBlank { "帖子 ${target.tid}" },
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = NeonColors.Ink,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "${target.forum}吧 · 帖号 ${target.tid} · 账号 ${state.verifiedName}（UID ${state.uid}）",
-                        fontSize = 11.5.sp,
-                        color = NeonColors.Muted
-                    )
-                }
-                if (hasProgress && !state.isBusy) {
-                    IconButton(onClick = onRequestReset) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteSweep,
-                            contentDescription = "重置本帖进度",
-                            tint = NeonColors.Rose
-                        )
-                    }
-                }
-            }
-
-            // Progress summary
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = NeonColors.SurfaceAlt,
-                border = BorderStroke(1.dp, NeonColors.Border),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "本轮进度：回复 $completed / $REPLY_COUNT · 点赞 ${if (step == Step.FINISHED) "1 / 1" else "0 / 1"}",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = NeonColors.Ink
-                        )
-                        val badgeLabel = when (step) {
-                            Step.FINISHED -> "今日已完成"
-                            Step.REPLIED -> "待点赞"
-                            Step.REPLY_PENDING -> "回复待核对"
-                            Step.LIKE_PENDING -> "点赞待核对"
-                            Step.READY -> if (completed > 0) "待继续" else "就绪"
-                        }
-                        val badgeColor = when (step) {
-                            Step.FINISHED -> NeonColors.Emerald
-                            Step.REPLY_PENDING, Step.LIKE_PENDING -> NeonColors.Rose
-                            else -> NeonColors.Amber
-                        }
-                        Text(
-                            text = badgeLabel,
-                            fontSize = 11.5.sp,
+                            text = item.title.ifBlank { "帖子 ${item.tid}" },
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = badgeColor
-                        )
-                    }
-                    val totalSteps = REPLY_COUNT + 1
-                    val doneSteps = completed + if (step == Step.FINISHED) 1 else 0
-                    LinearProgressIndicator(
-                        progress = { doneSteps.toFloat() / totalSteps.toFloat() },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(999.dp)),
-                        color = if (step == Step.FINISHED) NeonColors.Emerald else NeonColors.Amber,
-                        trackColor = NeonColors.SegmentTrack
-                    )
-                    Text(
-                        text = "执行规则：先在此帖发 1 条「3」，再在本人新楼层下回复 3 条「3」，完成后给本人刚发的新楼层点赞 1 次（跨天 00:00 自动重置）。",
-                        fontSize = 11.5.sp,
-                        color = NeonColors.Muted,
-                        lineHeight = 16.sp
-                    )
-                }
-            }
-
-            if (state.isStaleDay && rec != null) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = NeonColors.AmberTint,
-                    border = BorderStroke(1.dp, NeonColors.AmberBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "发现 ${rec.day} 的未完成断点，如原楼层已删可点右上角图标重置进度。",
-                            fontSize = 11.5.sp,
-                            color = NeonColors.Amber,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { onOpenPost(rec?.parentPid ?: 0L) },
-                    enabled = !state.isBusy,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, NeonColors.BorderStrong)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = NeonColors.InkSoft
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("打开原帖查看", fontSize = 12.5.sp, color = NeonColors.Ink)
-                }
-                if (hasProgress) {
-                    OutlinedButton(
-                        onClick = onRequestReset,
-                        enabled = !state.isBusy,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, NeonColors.RoseBorder)
-                    ) {
-                        Text("重置进度", fontSize = 12.5.sp, color = NeonColors.Rose)
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = !state.isBusy) { onAllowedChange(!state.allowed) }
-                    .padding(vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(
-                    checked = state.allowed,
-                    onCheckedChange = onAllowedChange,
-                    enabled = !state.isBusy,
-                    colors = CheckboxDefaults.colors(
-                        checkedColor = NeonColors.Emerald,
-                        uncheckedColor = NeonColors.Muted
-                    )
-                )
-                Text(
-                    text = "我已确认吧务指定此帖，并允许自动回帖与点赞。",
-                    fontSize = 12.5.sp,
-                    color = NeonColors.Ink
-                )
-            }
-
-            if (step == Step.REPLY_PENDING || step == Step.LIKE_PENDING) {
-                val isReply = step == Step.REPLY_PENDING
-                val label = if (isReply) "回复" else "点赞"
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = NeonColors.RoseTint,
-                    border = BorderStroke(1.dp, NeonColors.RoseBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "上次${label}结果待人工核对",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = NeonColors.Rose
-                        )
-                        if (rec != null && rec.sentAt > 0) {
-                            Text(
-                                text = "发送时间 · ${DateFormat.getDateTimeInstance().format(Date(rec.sentAt))}",
-                                fontSize = 11.5.sp,
-                                color = NeonColors.InkSoft
-                            )
-                        }
-                        if (!isReply && rec != null) {
-                            Text(
-                                text = "待核对点赞目标 · 本人第 ${rec.floor} 楼（回复编号 ${rec.pid}）",
-                                fontSize = 11.5.sp,
-                                color = NeonColors.InkSoft
-                            )
-                        }
-                        if (isReply && completed == 0) {
-                            Text(
-                                text = "请打开原帖检查首条评论「3」是否已发出。若已发出，粘贴该楼层的分享链接以继续后 3 条楼中楼。",
-                                fontSize = 12.sp,
-                                color = NeonColors.InkSoft,
-                                lineHeight = 17.sp
-                            )
-                            OutlinedTextField(
-                                value = state.recoveryLink,
-                                onValueChange = onRecoveryLinkChange,
-                                enabled = !state.isBusy,
-                                label = { Text("本轮首条评论的楼层链接", fontSize = 12.sp) },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = expTextFieldColors()
-                            )
-                        } else if (isReply && rec != null) {
-                            Text(
-                                text = "待核对第 ${completed + 1} / $REPLY_COUNT 条楼中楼 · 所属楼层编号 ${rec.parentPid}",
-                                fontSize = 12.sp,
-                                color = NeonColors.InkSoft
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = { onReconcile(true) },
-                                enabled = !state.isBusy && state.allowed,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = NeonColors.Emerald)
-                            ) {
-                                Text("确认已$label", fontSize = 12.5.sp)
-                            }
-                            OutlinedButton(
-                                onClick = { onReconcile(false) },
-                                enabled = !state.isBusy && state.allowed,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, NeonColors.BorderStrong)
-                            ) {
-                                Text("确认未$label", fontSize = 12.5.sp, color = NeonColors.Ink)
-                            }
-                        }
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onStartOrContinue,
-                        enabled = !state.isBusy && (step == Step.FINISHED || (state.allowed && state.parsedInterval != null)),
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (step == Step.FINISHED) NeonColors.Emerald else NeonColors.Brand,
-                            contentColor = Color.White
-                        )
-                    ) {
-                        Icon(
-                            imageVector = when (step) {
-                                Step.FINISHED -> Icons.Rounded.Refresh
-                                else -> Icons.Rounded.PlayArrow
-                            },
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                            color = NeonColors.Ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = when (step) {
-                                Step.FINISHED -> "只刷新经验"
-                                Step.REPLIED -> "继续点赞"
-                                else -> if (completed > 0) "继续楼中楼回复" else "手动开始"
-                            },
-                            fontWeight = FontWeight.SemiBold
+                            text = badgeLabel,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = badgeColor
                         )
                     }
-                    if (state.isRunningTask) {
-                        OutlinedButton(
-                            onClick = onStop,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, NeonColors.RoseBorder)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Stop,
-                                contentDescription = "停止",
-                                tint = NeonColors.Rose,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("停止", color = NeonColors.Rose)
-                        }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = buildString {
+                            if (item.forum.isNotBlank()) append(item.forum).append("吧 · ")
+                            append("帖号 ").append(item.tid)
+                            append(" · 回复 ").append(completed).append("/").append(REPLY_COUNT)
+                            if (item.record.liked || step == Step.FINISHED) append(" · 已自赞")
+                        },
+                        fontSize = 11.5.sp,
+                        color = NeonColors.Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                IconButton(
+                    onClick = onRunSingle,
+                    enabled = !busy && accountBound,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = if (step == Step.FINISHED) Icons.Rounded.Refresh else Icons.Rounded.PlayArrow,
+                        contentDescription = if (step == Step.FINISHED) "刷新经验" else "立即执行此帖",
+                        tint = if (step == Step.FINISHED) NeonColors.Emerald else NeonColors.BrandText,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { onOpenPost(item.record.parentPid) },
+                    enabled = !busy,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = "打开原帖",
+                        tint = NeonColors.InkSoft,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+                if (hasProgress) {
+                    IconButton(
+                        onClick = onReset,
+                        enabled = !busy,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Replay,
+                            contentDescription = "重置此帖进度",
+                            tint = NeonColors.Amber,
+                            modifier = Modifier.size(17.dp)
+                        )
                     }
                 }
+                IconButton(
+                    onClick = onRemove,
+                    enabled = !busy,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "移除此帖",
+                        tint = NeonColors.Muted,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+
+            val totalSteps = REPLY_COUNT + 1
+            val doneSteps = completed + if (item.record.liked || step == Step.FINISHED) 1 else 0
+            LinearProgressIndicator(
+                progress = { doneSteps.toFloat() / totalSteps.toFloat() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = when {
+                    step == Step.FINISHED -> NeonColors.Emerald
+                    item.isRunning -> NeonColors.Brand
+                    else -> NeonColors.Amber
+                },
+                trackColor = NeonColors.SegmentTrack
+            )
+
+            if (item.lastMessage.isNotBlank()) {
+                Text(
+                    text = item.lastMessage,
+                    fontSize = 11.5.sp,
+                    color = if (step == Step.FINISHED) NeonColors.Emerald else NeonColors.InkSoft,
+                    lineHeight = 16.sp
+                )
             }
         }
     }
@@ -782,7 +668,7 @@ private fun ExperienceStatusCard(state: ExperienceUiState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(13.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (state.isBusy) {

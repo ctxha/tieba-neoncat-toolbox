@@ -13,28 +13,28 @@ import java.io.IOException
 
 class ExperienceTests {
     private val t = Target(100, 200, "测试", "水贴", 345, 2)
-    private val own = OwnComment(777, 6, 42, 100, 200)
-    private val start = Record("2026-12-10")
+    private val own = OwnComment(777, 6, 42, 100, 200, createdAt = 1000L, content = "3")
+    private val start = Record("2026-12-11")
 
     private inner class Fake : Actions {
         val calls = mutableListOf<String>()
-        var next = t
         var fail = ""
         var after: Long? = 14
+        var parent = own
+        var nthFailure = 1
+
         override suspend fun score(): Long? {
             val before = "score" !in calls
             calls += "score"
             return if (before) 10 else after
         }
 
-        override suspend fun createComment(): Long {
+        override suspend fun createComment(): OwnComment {
             calls += "create"
             if (fail == "create") throw IOException("timeout")
-            return own.pid
+            return own
         }
 
-        var parent = own
-        var nthFailure = 1
         override suspend fun verifyParent(pid: Long): OwnComment {
             calls += "verify $pid"
             return parent
@@ -55,7 +55,7 @@ class ExperienceTests {
     @Test
     fun linkAcceptsThreadAndShareTextOnly() {
         assertEquals(123L, threadId("看这个 https://tieba.baidu.com/p/123?pid=456"))
-        assertEquals(123L, threadId("【百度贴吧分享 https://jump2.bdimg.com/p/123456】")?.let { if (it == 123456L) 123L else it })
+        assertEquals(123456L, threadId("【百度贴吧分享 https://jump2.bdimg.com/p/123456】"))
         assertEquals(123L, threadId("分享帖子（https://c.tieba.baidu.com/p/123?fr=share）"))
         assertEquals(123L, threadId("https://tieba.baidu.com/mo/q/m?kz=123"))
         for (url in listOf(
@@ -67,13 +67,10 @@ class ExperienceTests {
         )) {
             assertNull(threadId(url))
         }
-        assertEquals(456L, linkedCommentId("https://tieba.baidu.com/p/123?pid=456#456"))
-        assertEquals(789L, linkedCommentId("https://tieba.baidu.com/p/123#789"))
     }
 
     @Test
     fun firstReplyExcludesMainPostAndOtherThreads() {
-        // Includes the main post, floors 4 and 3, and a floor 2 belonging to a different thread.
         val wire = "123b120a08c8011205666f72756d420808641a0474657374320708021801f00264" +
             "320708091804f002643208080f1802f002e7073207080c1803f00264"
         val bytes = wire.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -84,46 +81,52 @@ class ExperienceTests {
     }
 
     @Test
-    fun eachMutationOnceThenOnlyReads() = runTest {
+    fun runsOneFloorThreeRepliesAndLikesOwnCommentOnce() = runTest {
         val api = Fake()
         var progress = start
-        assertTrue(execute(progress, t, 42, 1, api) { progress = it }.contains("+4"))
+        val summary = execute(progress, t, 42, 1, api) { progress = it }
+        assertTrue(summary.contains("+4"))
         assertEquals(Step.FINISHED, progress.step)
+        assertTrue(progress.liked)
+        assertEquals(777L, progress.parentPid)
+        assertEquals(4, progress.completed)
+        // Re-running after FINISHED must only check score and NEVER reply or like again
         execute(progress, t, 42, 1, api) { fail("completed task wrote a new checkpoint") }
+        assertEquals(1, api.calls.count { it == "create" })
         assertEquals(3, api.calls.count { it == "reply" })
-        assertEquals(4, api.calls.count { it == "verify 777" })
-        assertEquals(
-            listOf("score", "create", "verify 777", "reply", "verify 777", "reply", "verify 777", "reply"),
-            api.calls.take(8)
-        )
-        assertEquals(listOf("verify 777", "like 777", "score", "score"), api.calls.takeLast(4))
+        assertEquals(1, api.calls.count { it == "like 777" })
+        assertEquals(listOf("score", "create", "reply", "reply", "reply", "like 777", "score", "score"), api.calls)
     }
 
     @Test
-    fun lostReceiptBlocksAutomaticReplay() = runTest {
-        for (action in listOf("create", "reply", "like")) {
-            val api = Fake().apply { fail = action }
-            var progress = start
-            assertTrue(runCatching { execute(progress, t, 42, 1, api) { progress = it } }.isFailure)
-            assertEquals(if (action == "like") Step.LIKE_PENDING else Step.REPLY_PENDING, progress.step)
-            val previous = api.calls.toList()
-            assertTrue(runCatching { execute(progress, t, 42, 1, api) { progress = it } }.isFailure)
-            assertEquals(previous, api.calls)
-        }
+    fun failedStepResumesDirectlyWithoutManualReconcileLock() = runTest {
+        val api = Fake().apply { fail = "reply"; nthFailure = 2 }
+        var progress = start
+        assertTrue(runCatching { execute(progress, t, 42, 1, api) { progress = it } }.isFailure)
+        assertEquals(Step.READY, progress.step)
+        assertEquals(2, progress.completed)
+        assertEquals(777L, progress.parentPid)
+        // Next tap directly resumes remaining 2 replies and 1 self-like without any manual reconcile step
+        api.fail = ""
+        execute(progress, t, 42, 1, api) { progress = it }
+        assertEquals(Step.FINISHED, progress.step)
+        assertEquals(4, progress.completed)
+        assertTrue(progress.liked)
+        assertEquals(1, api.calls.count { it == "create" })
+        assertEquals(1, api.calls.count { it == "like 777" })
     }
 
     @Test
-    fun deletedOwnFloorPausesBeforeSelfLike() = runTest {
+    fun alreadyLikedRecordNeverLikesTwice() = runTest {
         val api = Fake()
-        var r = start.copy(step = Step.REPLIED, parentPid = 777, completed = 4)
-        api.parent = own.copy(uid = 999)
-        assertTrue(runCatching { execute(r, t, 42, 1, api) { r = it } }.isFailure)
-        assertEquals(Step.REPLIED, r.step)
+        var progress = start.copy(step = Step.REPLIED, parentPid = 777, completed = 4, liked = true)
+        execute(progress, t, 42, 1, api) { progress = it }
+        assertEquals(Step.FINISHED, progress.step)
         assertFalse(api.calls.any { it.startsWith("like") })
     }
 
     @Test
-    fun rejectsOtherUserMainPostMismatchedThreadOrMissingParentBeforeWriting() = runTest {
+    fun rejectsOtherUserOrInvalidParentBeforeWriting() = runTest {
         for (bad in listOf(
             own.copy(uid = 999),
             own.copy(uid = 0),
@@ -143,69 +146,12 @@ class ExperienceTests {
     }
 
     @Test
-    fun thirdReplyUncertainResumesWithOnlyRemainingReplies() = runTest {
-        for (observed in listOf(true, false)) {
-            val api = Fake().apply { fail = "reply"; nthFailure = 2 }
-            var r = start
-            assertTrue(runCatching { execute(r, t, 42, 1, api) { r = it } }.isFailure)
-            assertEquals(2, r.completed)
-            assertEquals(777L, r.parentPid)
-            r = reconcileRecord(r, observed)
-            api.fail = ""
-            val attempts = api.calls.count { it == "reply" }
-            execute(r, t, 42, 1, api) { r = it }
-            assertEquals(if (observed) 1 else 2, api.calls.count { it == "reply" } - attempts)
-            assertEquals(4, r.completed)
-        }
-    }
-
-    @Test
-    fun missingParentOnResumeDoesNotCreateAnotherRoot() = runTest {
-        val record = start.copy(parentPid = 0, completed = 2)
-        val api = Fake()
-        assertTrue(runCatching { execute(record, t, 42, 1, api) {} }.isFailure)
-        assertTrue(api.calls.isEmpty())
-    }
-
-    @Test
-    fun unknownFirstReplyRequiresVerifiedNewFloorWithClockSkewTolerance() = runTest {
-        val pending = start.copy(step = Step.REPLY_PENDING, sentAt = 1000000, pid = t.firstPid)
-        assertTrue(runCatching { reconcileRecord(pending, true) }.isFailure)
-        val recovered = own.copy(createdAt = 1001, content = "3")
-        checkRecovery(pending, t, 42, recovered)
-        // Small negative clock skew (local clock 5s ahead of Baidu server) should still pass
-        checkRecovery(pending, t, 42, recovered.copy(createdAt = 995))
-        for (bad in listOf(
-            recovered.copy(createdAt = 950),
-            recovered.copy(createdAt = 1300),
-            recovered.copy(content = "别的内容"),
-            recovered.copy(uid = 99),
-            recovered.copy(pid = t.firstPid),
-            recovered.copy(tid = 999)
-        )) {
-            assertTrue(runCatching { checkRecovery(pending, t, 42, bad) }.isFailure)
-        }
-        val api = Fake()
-        val record = reconcileRecord(pending.copy(parentPid = recovered.pid), true)
-        execute(record, t, 42, 1, api) {}
-        assertFalse("create" in api.calls)
-        assertEquals(3, api.calls.count { it == "reply" })
-    }
-
-    @Test
-    fun emptyThreadCreatesItsOwnFloorThenLikesOwnFloor() = runTest {
+    fun emptyThreadCreatesOwnFloorAndLikesOwnFloor() = runTest {
         val api = Fake()
         execute(start, t.copy(firstPid = 0, floor = 0), 42, 1, api) {}
         assertEquals(1, api.calls.count { it == "create" })
         assertEquals(3, api.calls.count { it == "reply" })
-        assertTrue("like 777" in api.calls)
-    }
-
-    @Test
-    fun pauseIfCheckpointCannotBeSaved() = runTest {
-        val api = Fake()
-        assertTrue(runCatching { execute(start, t, 42, 1, api) { throw IOException() } }.isFailure)
-        assertEquals(listOf("score"), api.calls)
+        assertEquals(1, api.calls.count { it == "like 777" })
     }
 
     @Test
@@ -220,14 +166,12 @@ class ExperienceTests {
 
     @Test
     fun captchaValidationHandlesNestedVcodeObjectWithoutFalsePositive() {
-        // Real Tieba /f/commit/post/add success response often carries nested vcode with need_vcode=0
         ThreadApi.validate(
-            JSONObject("""{"no":0,"error":"","data":{"pid":12345,"vcode":{"need_vcode":0,"str_reason":""}}}"""),
+            JSONObject("""{"no":0,"error":"","data":{"pid":0,"vcode":{"need_vcode":0,"str_reason":""}}}"""),
             "no"
         )
         ThreadApi.validate(JSONObject("""{"no":0,"data":{"need_vcode":0}}"""), "no")
 
-        // Real captcha / errors must still fail
         for (json in listOf(
             "{}",
             """{"no":0,"data":{"need_vcode":1}}""",
@@ -252,7 +196,6 @@ class ExperienceTests {
         assertFalse(params.containsKey("content_type"))
         assertTrue(params["sign"].orEmpty().length == 32)
 
-        // Already-liked error should be accepted when allowAlreadyAgreed=true
         ThreadApi.validate(
             JSONObject("""{"error_code":"3280001","error_msg":"已经点过赞了"}"""),
             "error_code",
@@ -267,5 +210,45 @@ class ExperienceTests {
                 )
             }.isFailure
         )
+    }
+
+    @Test
+    fun extractMultipleThreadIdsDeduplicatesAndHandlesChinesePunctuation() {
+        val mixed = """
+            【贴吧分享】https://tieba.baidu.com/p/10001?pid=99】，还有这个https://jump2.bdimg.com/p/20002
+            重复的 https://tieba.baidu.com/p/10001 无效的 https://evil.example/p/99999
+            手机端（https://c.tieba.baidu.com/p/30003?fr=share）和 https://tieba.baidu.com/mo/q/m?kz=40004
+        """.trimIndent()
+        assertEquals(listOf(10001L, 20002L, 30003L, 40004L), extractThreadIds(mixed))
+        assertEquals(emptyList<Long>(), extractThreadIds("没有链接的纯文本"))
+    }
+
+    @Test
+    fun batchSkipsDoneContinuesOnThreadErrorAndStopsOnCaptcha() = runTest {
+        val executed = mutableListOf<Long>()
+        val summary = executeBatch(
+            tids = listOf(1L, 2L, 3L, 4L, 5L),
+            interval = 1,
+            readRecord = { tid ->
+                when (tid) {
+                    1L -> start.copy(step = Step.FINISHED, liked = true)
+                    else -> start
+                }
+            },
+            runSingle = { tid ->
+                executed += tid
+                when (tid) {
+                    2L -> throw IOException("帖子不存在或已删除")
+                    3L -> "已完成 · +4"
+                    4L -> throw IOException("贴吧要求安全验证，请先在贴吧官方 App 处理。")
+                    else -> "should not reach"
+                }
+            }
+        )
+        assertEquals(listOf(2L, 3L, 4L), executed)
+        assertEquals(1, summary.alreadyDone)
+        assertEquals(1, summary.succeeded)
+        assertEquals(2, summary.failed)
+        assertTrue(summary.stoppedEarlyReason?.contains("安全验证") == true)
     }
 }
