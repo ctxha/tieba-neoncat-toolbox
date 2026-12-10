@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ManageSearch
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -36,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.tiebatoolbox.android.bili.ui.BiliExpApp
+import com.tiebatoolbox.android.bili.ui.BiliViewModel
 import com.tiebatoolbox.android.desk.ui.DeskViewModel
 import com.tiebatoolbox.android.desk.ui.NeonCatTheme
 import com.tiebatoolbox.android.desk.ui.NeonColors
@@ -48,7 +51,9 @@ import com.tiebatoolbox.android.theme.FrostedBar
 import com.tiebatoolbox.android.theme.FrostedThemeState
 import com.tiebatoolbox.android.theme.ThemeSettingsSheet
 
-enum class ToolboxTab { DESK, SIGN }
+enum class ToolboxTab { DESK, SIGN, BILI }
+
+private val BiliNavPink = Color(0xFFFB7299)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -76,13 +81,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun TiebaToolboxApp(
     deskVm: DeskViewModel = viewModel(),
-    signVm: SignViewModel = viewModel()
+    signVm: SignViewModel = viewModel(),
+    biliVm: BiliViewModel = viewModel()
 ) {
     var activeTab by rememberSaveable { mutableStateOf(ToolboxTab.DESK) }
     var showThemeSheet by remember { mutableStateOf(false) }
     val signState by signVm.state.collectAsState()
 
-    BackHandler(enabled = activeTab == ToolboxTab.SIGN && !showThemeSheet) {
+    BackHandler(enabled = activeTab != ToolboxTab.DESK && !showThemeSheet) {
         activeTab = ToolboxTab.DESK
     }
 
@@ -109,7 +115,7 @@ fun TiebaToolboxApp(
                                 label = {
                                     Text(
                                         text = "回复查询",
-                                        fontSize = 12.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = if (activeTab == ToolboxTab.DESK) FontWeight.Bold else FontWeight.Medium
                                     )
                                 },
@@ -127,14 +133,14 @@ fun TiebaToolboxApp(
                                 icon = {
                                     Icon(
                                         imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = "一键签到"
+                                        contentDescription = "贴吧签到"
                                     )
                                 },
                                 label = {
                                     val suffix = if (signState.pendingCount > 0) " (${signState.pendingCount})" else ""
                                     Text(
-                                        text = "一键签到$suffix",
-                                        fontSize = 12.sp,
+                                        text = "贴吧签到$suffix",
+                                        fontSize = 11.5.sp,
                                         fontWeight = if (activeTab == ToolboxTab.SIGN) FontWeight.Bold else FontWeight.Medium
                                     )
                                 },
@@ -142,6 +148,30 @@ fun TiebaToolboxApp(
                                     selectedIconColor = SignColors.EmeraldDark,
                                     selectedTextColor = SignColors.EmeraldDark,
                                     indicatorColor = SignColors.EmeraldTint,
+                                    unselectedIconColor = NeonColors.Muted,
+                                    unselectedTextColor = NeonColors.Muted
+                                )
+                            )
+                            NavigationBarItem(
+                                selected = activeTab == ToolboxTab.BILI,
+                                onClick = { activeTab = ToolboxTab.BILI },
+                                icon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bolt,
+                                        contentDescription = "B站经验"
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "B站经验",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (activeTab == ToolboxTab.BILI) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = BiliNavPink,
+                                    selectedTextColor = BiliNavPink,
+                                    indicatorColor = BiliNavPink.copy(alpha = 0.18f),
                                     unselectedIconColor = NeonColors.Muted,
                                     unselectedTextColor = NeonColors.Muted
                                 )
@@ -164,6 +194,11 @@ fun TiebaToolboxApp(
                     )
                     ToolboxTab.SIGN -> TiebaAutoSignApp(
                         vm = signVm,
+                        onOpenThemeSettings = { showThemeSheet = true },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    ToolboxTab.BILI -> BiliExpApp(
+                        vm = biliVm,
                         onOpenThemeSettings = { showThemeSheet = true },
                         modifier = Modifier.fillMaxSize()
                     )
