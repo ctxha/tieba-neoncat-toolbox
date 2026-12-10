@@ -73,15 +73,17 @@ object TiebaSignClient {
         return out.toByteArray()
     }
 
-    private suspend fun requestJson(
+    internal suspend fun requestJson(
         url: String,
         method: String = "GET",
         formParams: List<Pair<String, String>>? = null,
         cookie: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
-        timeoutMs: Int = 15000
+        timeoutMs: Int = 15000,
+        singleAttempt: Boolean = false,
+        userAgent: String = USER_AGENT
     ): JSONObject = withContext(Dispatchers.IO) {
-        val retries = intArrayOf(1200, 2600)
+        val retries = if (singleAttempt) intArrayOf() else intArrayOf(1200, 2600)
         var attempt = 0
         while (true) {
             coroutineContext.ensureActive()
@@ -95,7 +97,7 @@ object TiebaSignClient {
                         connectTimeout = timeoutMs
                         readTimeout = timeoutMs
                         instanceFollowRedirects = false
-                        setRequestProperty("User-Agent", USER_AGENT)
+                        setRequestProperty("User-Agent", userAgent)
                         setRequestProperty("Accept", "application/json, text/plain, */*")
                         setRequestProperty("Accept-Encoding", "gzip, deflate")
                         setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
@@ -113,10 +115,11 @@ object TiebaSignClient {
                     try {
                         if (formParams != null) {
                             val payload = encodeForm(formParams)
+                            if (singleAttempt) conn.setFixedLengthStreamingMode(payload.size)
                             conn.outputStream.use { it.write(payload) }
                         }
                         val code = conn.responseCode
-                        if (code in setOf(301, 302, 303, 307, 308) && hops < 3) {
+                        if (!singleAttempt && code in setOf(301, 302, 303, 307, 308) && hops < 3) {
                             val loc = conn.getHeaderField("Location")?.trim().orEmpty()
                             if (loc.isNotEmpty()) {
                                 val nextUrl = if (loc.startsWith("http://", ignoreCase = true)) {
