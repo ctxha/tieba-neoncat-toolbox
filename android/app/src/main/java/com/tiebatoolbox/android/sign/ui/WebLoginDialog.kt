@@ -100,7 +100,7 @@ fun WebLoginDialog(
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = SignColors.Surface
+            color = SignColors.SurfaceSolid
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(

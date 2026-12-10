@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
@@ -105,9 +106,15 @@ import com.tiebatoolbox.android.sign.ui.SignUiState
 import com.tiebatoolbox.android.sign.ui.SignViewModel
 import com.tiebatoolbox.android.sign.ui.StatusTone
 import com.tiebatoolbox.android.sign.ui.WebLoginDialog
+import com.tiebatoolbox.android.theme.FrostedBar
+import com.tiebatoolbox.android.theme.FrostedCard
 
 @Composable
-fun TiebaAutoSignApp(vm: SignViewModel = viewModel(), modifier: Modifier = Modifier) {
+fun TiebaAutoSignApp(
+    vm: SignViewModel = viewModel(),
+    onOpenThemeSettings: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
     val state by vm.state.collectAsState()
     val context = LocalContext.current
 
@@ -124,10 +131,11 @@ fun TiebaAutoSignApp(vm: SignViewModel = viewModel(), modifier: Modifier = Modif
 
     Scaffold(
         modifier = modifier,
-        containerColor = SignColors.Canvas,
+        containerColor = Color.Transparent,
         topBar = {
             SignHeaderBar(
                 scheduleEnabled = state.scheduleEnabled,
+                onOpenTheme = onOpenThemeSettings,
                 onShowNotice = { showNoticeDialog = true },
                 onShowSchedule = { showScheduleDialog = true },
                 onShowLogs = { showLogsDialog = true }
@@ -269,7 +277,7 @@ fun TiebaAutoSignApp(vm: SignViewModel = viewModel(), modifier: Modifier = Modif
     if (delTarget != null) {
         AlertDialog(
             onDismissRequest = { pendingDeleteAccount = null },
-            containerColor = SignColors.Surface,
+            containerColor = SignColors.SurfaceSolid,
             title = { Text("移除本地账号", fontWeight = FontWeight.Bold) },
             text = { Text("确定要从本机移除「${delTarget.displayName}」的登录凭证吗？（不会影响百度账号本身）") },
             confirmButton = {
@@ -295,20 +303,21 @@ fun TiebaAutoSignApp(vm: SignViewModel = viewModel(), modifier: Modifier = Modif
 @Composable
 private fun SignHeaderBar(
     scheduleEnabled: Boolean,
+    onOpenTheme: () -> Unit,
     onShowNotice: () -> Unit,
     onShowSchedule: () -> Unit,
     onShowLogs: () -> Unit
 ) {
-    Surface(color = SignColors.Surface) {
+    FrostedBar {
         Column(modifier = Modifier.statusBarsPadding()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 NeonSignMark(modifier = Modifier.size(34.dp))
-                Spacer(modifier = Modifier.width(9.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -321,7 +330,7 @@ private fun SignHeaderBar(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         SignPillTag(
                             text = "氖猫版",
                             fg = SignColors.EmeraldDark,
@@ -338,19 +347,22 @@ private fun SignHeaderBar(
                     )
                 }
 
-                IconButton(onClick = onShowNotice, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.Campaign, contentDescription = "隐私与开源声明", tint = SignColors.Emerald, modifier = Modifier.size(20.dp))
+                IconButton(onClick = onOpenTheme, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.Palette, contentDescription = "主题与磨砂设置", tint = SignColors.Indigo, modifier = Modifier.size(19.dp))
                 }
-                IconButton(onClick = onShowSchedule, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onShowNotice, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.Campaign, contentDescription = "隐私与开源声明", tint = SignColors.Emerald, modifier = Modifier.size(19.dp))
+                }
+                IconButton(onClick = onShowSchedule, modifier = Modifier.size(32.dp)) {
                     Icon(
                         Icons.Rounded.Schedule,
                         contentDescription = "定时自动签到",
                         tint = if (scheduleEnabled) SignColors.Emerald else SignColors.InkSoft,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
-                IconButton(onClick = onShowLogs, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.History, contentDescription = "签到记录", tint = SignColors.InkSoft, modifier = Modifier.size(20.dp))
+                IconButton(onClick = onShowLogs, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.History, contentDescription = "签到记录", tint = SignColors.InkSoft, modifier = Modifier.size(19.dp))
                 }
             }
             HorizontalDivider(color = SignColors.Border, thickness = 1.dp)
@@ -410,10 +422,8 @@ private fun AccountCard(
     onManualLogin: () -> Unit,
     onRequestDelete: (TiebaAccount) -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = SignColors.Surface,
-        border = BorderStroke(1.dp, SignColors.Border)
+    FrostedCard(
+        shape = RoundedCornerShape(14.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -552,10 +562,8 @@ private fun CheckInActionCard(
     onRefresh: () -> Unit,
     onStop: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = SignColors.Surface,
-        border = BorderStroke(1.dp, SignColors.Border)
+    FrostedCard(
+        shape = RoundedCornerShape(14.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -691,11 +699,9 @@ private fun SignKpiCard(
     badge: String = "",
     modifier: Modifier = Modifier
 ) {
-    Surface(
+    FrostedCard(
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = SignColors.Surface,
-        border = BorderStroke(1.dp, SignColors.Border)
+        shape = RoundedCornerShape(12.dp)
     ) {
         Column {
             Box(
@@ -728,10 +734,8 @@ private fun ForumFilterCard(
     onFilterChange: (ForumFilter) -> Unit,
     onSearchChange: (String) -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = SignColors.Surface,
-        border = BorderStroke(1.dp, SignColors.Border)
+    FrostedCard(
+        shape = RoundedCornerShape(14.dp)
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -741,6 +745,8 @@ private fun ForumFilterCard(
                         onClick = { onFilterChange(ForumFilter.ALL) },
                         label = { Text("全部 (${state.totalCount})", fontSize = 12.sp) },
                         colors = FilterChipDefaults.filterChipColors(
+                            containerColor = Color.Transparent,
+                            labelColor = SignColors.InkSoft,
                             selectedContainerColor = SignColors.EmeraldTint,
                             selectedLabelColor = SignColors.EmeraldDark
                         )
@@ -752,6 +758,8 @@ private fun ForumFilterCard(
                         onClick = { onFilterChange(ForumFilter.PENDING) },
                         label = { Text("待签 (${state.pendingCount})", fontSize = 12.sp) },
                         colors = FilterChipDefaults.filterChipColors(
+                            containerColor = Color.Transparent,
+                            labelColor = SignColors.InkSoft,
                             selectedContainerColor = SignColors.IndigoTint,
                             selectedLabelColor = SignColors.Indigo
                         )
@@ -763,6 +771,8 @@ private fun ForumFilterCard(
                         onClick = { onFilterChange(ForumFilter.DONE) },
                         label = { Text("已签 (${state.doneCount})", fontSize = 12.sp) },
                         colors = FilterChipDefaults.filterChipColors(
+                            containerColor = Color.Transparent,
+                            labelColor = SignColors.InkSoft,
                             selectedContainerColor = SignColors.EmeraldTint,
                             selectedLabelColor = SignColors.EmeraldDark
                         )
@@ -774,6 +784,8 @@ private fun ForumFilterCard(
                         onClick = { onFilterChange(ForumFilter.FAILED) },
                         label = { Text("失败/跳过 (${state.failedOrSkippedCount})", fontSize = 12.sp) },
                         colors = FilterChipDefaults.filterChipColors(
+                            containerColor = Color.Transparent,
+                            labelColor = SignColors.InkSoft,
                             selectedContainerColor = SignColors.AmberTint,
                             selectedLabelColor = SignColors.Amber
                         )
@@ -798,9 +810,12 @@ private fun ForumFilterCard(
                 placeholder = { Text("搜索贴吧名称", fontSize = 13.sp, color = SignColors.Faint) },
                 shape = RoundedCornerShape(10.dp),
                 colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = SignColors.Ink,
+                    unfocusedTextColor = SignColors.Ink,
+                    cursorColor = SignColors.Emerald,
                     focusedBorderColor = SignColors.Emerald,
                     unfocusedBorderColor = SignColors.Border,
-                    focusedContainerColor = SignColors.Surface,
+                    focusedContainerColor = SignColors.SurfaceAlt,
                     unfocusedContainerColor = SignColors.SurfaceAlt
                 ),
                 modifier = Modifier.fillMaxWidth()
@@ -842,13 +857,11 @@ private fun ForumSignRowCard(
         )
     }
 
-    Surface(
+    FrostedCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = !isBusy && !forum.isDone, onClick = onTapSign),
-        shape = RoundedCornerShape(12.dp),
-        color = SignColors.Surface,
-        border = BorderStroke(1.dp, SignColors.Border)
+        shape = RoundedCornerShape(12.dp)
     ) {
         Row(
             modifier = Modifier
@@ -898,11 +911,9 @@ private data class Quad(val text: String, val fg: Color, val bg: Color, val bord
 
 @Composable
 private fun SignEmptyCard(hasAccount: Boolean, hasForums: Boolean) {
-    Surface(
+    FrostedCard(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = SignColors.Surface,
-        border = BorderStroke(1.dp, SignColors.Border)
+        shape = RoundedCornerShape(14.dp)
     ) {
         Column(
             modifier = Modifier
@@ -942,7 +953,7 @@ private fun SignStatusFooter(state: SignUiState) {
         StatusTone.WARN -> SignColors.Amber
         StatusTone.ERROR -> SignColors.Rose
     }
-    Surface(color = SignColors.Surface) {
+    FrostedBar {
         Column {
             HorizontalDivider(color = SignColors.Border, thickness = 1.dp)
             Row(
@@ -999,7 +1010,7 @@ private fun ManualCredentialDialog(
     var input by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = SignColors.Surface,
+        containerColor = SignColors.SurfaceSolid,
         title = { Text("手动粘贴 BDUSS / Cookie", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1048,7 +1059,7 @@ private fun ScheduleDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = SignColors.Surface,
+        containerColor = SignColors.SurfaceSolid,
         title = { Text("每日定时后台签到", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1118,7 +1129,7 @@ private fun LogsDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = SignColors.Surface,
+        containerColor = SignColors.SurfaceSolid,
         title = { Text("最近签到记录 (${logs.size})", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
             if (logs.isEmpty()) {
@@ -1173,7 +1184,7 @@ private fun LogsDialog(
 private fun PrivacyNoticeDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = SignColors.Surface,
+        containerColor = SignColors.SurfaceSolid,
         title = { Text("免费开源与隐私安全声明", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
             Column(

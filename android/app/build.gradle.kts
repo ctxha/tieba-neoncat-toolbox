@@ -12,8 +12,8 @@ android {
         applicationId = "com.tiebatoolbox.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.3-neoncat"
+        versionCode = 5
+        versionName = "1.1.0-neoncat"
     }
 
     buildTypes {
