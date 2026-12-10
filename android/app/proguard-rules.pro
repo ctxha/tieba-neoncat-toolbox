@@ -2,3 +2,4 @@
 -dontwarn org.w3c.dom.**
 -dontwarn javax.xml.**
 -keep class com.tiebatoolbox.android.sign.worker.DailySignWorker { *; }
+-keep class com.tiebatoolbox.android.experience.ExperienceForegroundService { *; }

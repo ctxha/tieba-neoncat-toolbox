@@ -1,10 +1,26 @@
 package com.tiebatoolbox.android.experience
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -31,7 +47,9 @@ import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -66,6 +84,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tiebatoolbox.android.desk.ui.NeonColors
 import com.tiebatoolbox.android.sign.core.TiebaAccount
@@ -82,6 +101,34 @@ fun ExperienceScreen(
 ) {
     val state by vm.state.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var batteryExempt by remember { mutableStateOf(isBatteryOptimizationIgnored(context)) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryExempt = isBatteryOptimizationIgnored(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notifyPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
+    fun ensureNotifyPermissionIfNeeded() {
+        if (state.backgroundEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifyPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     LaunchedEffect(account?.id, account?.bduss) {
         vm.syncAccount(account)
@@ -118,10 +165,28 @@ fun ExperienceScreen(
                 ExperienceOneClickCard(
                     state = state,
                     accountBound = account != null,
+                    batteryExempt = batteryExempt,
                     onInputChange = vm::updateInput,
                     onAddLinks = { vm.addLinksFromInput() },
                     onIntervalChange = vm::updateInterval,
-                    onRunAll = { vm.runAll(account) },
+                    onBackgroundToggle = { enabled ->
+                        vm.setBackgroundEnabled(enabled)
+                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                notifyPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                    },
+                    onRequestBatteryExempt = { requestBatteryOptimizationExemption(context) },
+                    onSkipPostedToggle = vm::setSkipPostedEnabled,
+                    onRunAll = {
+                        ensureNotifyPermissionIfNeeded()
+                        vm.runAll(account)
+                    },
                     onStop = vm::stopRunning
                 )
             }
@@ -170,7 +235,10 @@ fun ExperienceScreen(
                         item = item,
                         busy = state.isBusy,
                         accountBound = account != null,
-                        onRunSingle = { vm.runSingleThread(account, item.tid) },
+                        onRunSingle = {
+                            ensureNotifyPermissionIfNeeded()
+                            vm.runSingleThread(account, item.tid)
+                        },
                         onOpenPost = { pid -> openTiebaThread(context, item.tid, pid) },
                         onReset = { vm.resetThread(account, item.tid) },
                         onRemove = { vm.removeThread(item.tid) }
@@ -241,7 +309,7 @@ private fun ExperienceHeaderBar(
                         }
                     }
                     Text(
-                        text = "1 楼层 + 3 楼中楼 + 给自己评论赞 1 次 · 自动保存多帖",
+                        text = "1+3+自赞 · 可切后台继续 · 已发过自动跳过",
                         fontSize = 11.5.sp,
                         color = NeonColors.Muted,
                         maxLines = 1,
@@ -327,9 +395,13 @@ private fun ExperienceAccountCard(
 private fun ExperienceOneClickCard(
     state: ExperienceUiState,
     accountBound: Boolean,
+    batteryExempt: Boolean,
     onInputChange: (String) -> Unit,
     onAddLinks: () -> Unit,
     onIntervalChange: (String) -> Unit,
+    onBackgroundToggle: (Boolean) -> Unit,
+    onRequestBatteryExempt: () -> Unit,
+    onSkipPostedToggle: (Boolean) -> Unit,
     onRunAll: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -449,6 +521,96 @@ private fun ExperienceOneClickCard(
                     fontSize = 11.5.sp,
                     color = NeonColors.Rose
                 )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = state.backgroundEnabled,
+                    onClick = { onBackgroundToggle(!state.backgroundEnabled) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.NotificationsActive,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    label = { Text("后台继续运行", fontSize = 11.5.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = NeonColors.EmeraldTint,
+                        selectedLabelColor = NeonColors.Emerald,
+                        selectedLeadingIconColor = NeonColors.Emerald,
+                        labelColor = NeonColors.InkSoft
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = state.backgroundEnabled,
+                        borderColor = NeonColors.Border,
+                        selectedBorderColor = NeonColors.EmeraldBorder
+                    )
+                )
+                FilterChip(
+                    selected = state.skipPostedEnabled,
+                    enabled = !state.isBusy,
+                    onClick = { onSkipPostedToggle(!state.skipPostedEnabled) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.FastForward,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    label = { Text("已发过直接跳过", fontSize = 11.5.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = NeonColors.BrandTint,
+                        selectedLabelColor = NeonColors.BrandText,
+                        selectedLeadingIconColor = NeonColors.BrandText,
+                        labelColor = NeonColors.InkSoft
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = !state.isBusy,
+                        selected = state.skipPostedEnabled,
+                        borderColor = NeonColors.Border,
+                        selectedBorderColor = NeonColors.BrandBorder
+                    )
+                )
+            }
+
+            if (state.backgroundEnabled && !batteryExempt) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = NeonColors.AmberTint,
+                    border = BorderStroke(1.dp, NeonColors.AmberBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onRequestBatteryExempt() }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "国产手机切后台可能冻结进程，点此设为「允许后台 / 忽略电池优化」",
+                            fontSize = 11.5.sp,
+                            color = NeonColors.Amber,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "去开启 ›",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = NeonColors.Amber
+                        )
+                    }
+                }
             }
 
             if (state.isRunningTask) {
@@ -715,6 +877,30 @@ private fun expTextFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedLabelColor = NeonColors.Muted,
     cursorColor = NeonColors.Brand
 )
+
+private fun isBatteryOptimizationIgnored(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+    return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
+}
+
+@SuppressLint("BatteryLife")
+private fun requestBatteryOptimizationExemption(context: Context) {
+    val pkgUri = Uri.parse("package:${context.packageName}")
+    val intents = listOf(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri),
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+    )
+    for (intent in intents) {
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {
+        }
+    }
+    Toast.makeText(context, "请在系统设置中将本应用电池策略设为「无限制 / 允许完全后台行为」", Toast.LENGTH_LONG).show()
+}
 
 private fun openTiebaThread(context: Context, tid: Long, pid: Long = 0L) {
     val deepLink = Uri.parse("com.baidu.tieba://unidispatch/pb?tid=$tid&kz=$tid").buildUpon()

@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -35,6 +36,11 @@ internal data class SavedExpThread(
     val lastMessage: String = ""
 )
 
+internal data class SingleRunOutcome(
+    val message: String,
+    val skippedAlreadyPosted: Boolean = false
+)
+
 internal data class BatchSummary(
     val total: Int,
     val succeeded: Int,
@@ -49,7 +55,7 @@ internal data class BatchSummary(
             append("一键任务结束（")
         }
         append("本次完成 ").append(succeeded).append(" 帖")
-        if (alreadyDone > 0) append("，今日已完成 ").append(alreadyDone).append(" 帖")
+        if (alreadyDone > 0) append("，已发过跳过 ").append(alreadyDone).append(" 帖")
         if (failed > 0) append("，失败 ").append(failed).append(" 帖")
         append("）。")
     }
@@ -62,7 +68,13 @@ internal fun isBlockingBatchError(message: String?): Boolean {
     return listOf("安全验证", "验证码", "已失效", "重新登录", "HTTP 401", "HTTP 403").any { m.contains(it) }
 }
 
+internal fun isRateLimitError(message: String?): Boolean {
+    val m = message.orEmpty()
+    return listOf("太频繁", "过于频繁", "操作频繁", "稍后再试", "限流", "HTTP 429").any { m.contains(it) }
+}
+
 internal interface Actions {
+    suspend fun checkAlreadyPostedToday(): String? = null
     suspend fun createComment(): OwnComment
     suspend fun score(): Long?
     suspend fun verifyParent(pid: Long): OwnComment
@@ -70,15 +82,16 @@ internal interface Actions {
     suspend fun like(pid: Long)
 }
 
-internal suspend fun execute(
+internal suspend fun executeWithOutcome(
     initial: Record,
     preview: Target,
     uid: Long,
     interval: Int,
     actions: Actions,
+    skipIfAlreadyPosted: Boolean = true,
     onStatus: (String) -> Unit = {},
     save: (Record) -> Unit
-): String {
+): SingleRunOutcome {
     var record = initial
     fun checkpoint(next: Record) {
         save(next)
@@ -86,6 +99,22 @@ internal suspend fun execute(
     }
     require(interval in 1..3600 && initial.completed in 0..REPLY_COUNT)
     require(uid > 0)
+
+    if (skipIfAlreadyPosted && record.step == Step.READY && record.completed == 0) {
+        onStatus("正在检查今日是否已在该帖发言…")
+        val alreadyReason = actions.checkAlreadyPostedToday()
+        if (!alreadyReason.isNullOrBlank()) {
+            checkpoint(
+                record.copy(
+                    step = Step.FINISHED,
+                    completed = REPLY_COUNT,
+                    liked = true,
+                    sentAt = System.currentTimeMillis()
+                )
+            )
+            return SingleRunOutcome(message = alreadyReason, skippedAlreadyPosted = true)
+        }
+    }
 
     var cachedParent: OwnComment? = null
 
@@ -108,7 +137,7 @@ internal suspend fun execute(
         }
         if (record.completed == 0) {
             onStatus("正在读取目标吧初始经验…")
-            val before = actions.score()
+            val before = runCatching { withTimeoutOrNull(4500L) { actions.score() } }.getOrNull()
             onStatus("正在发表第 1 / $REPLY_COUNT 条评论「3」并自动定位本人楼层…")
             val created = actions.createComment()
             check(
@@ -167,8 +196,39 @@ internal suspend fun execute(
                     ownFloor.fid == preview.fid &&
                     ownFloor.floor > 1
             ) { "本人新评论楼层状态异常，无法点赞。" }
-            onStatus("正在给自己第 ${ownFloor.floor} 楼的评论点赞（仅 1 次）…")
-            actions.like(ownFloor.pid)
+            if (record.sentAt > 0) {
+                val coolRemain = (2500L - (System.currentTimeMillis() - record.sentAt)).coerceIn(0L, 2500L)
+                if (coolRemain > 0L) {
+                    onStatus("回复已完成，稍候 ${((coolRemain + 999L) / 1000L)}s 后给自己点赞…")
+                    delay(coolRemain)
+                }
+            }
+            val retryWaitsSec = intArrayOf(8, 18, 30)
+            var attempt = 0
+            while (true) {
+                onStatus(
+                    if (attempt == 0) "正在给自己第 ${ownFloor.floor} 楼的评论点赞（仅 1 次）…"
+                    else "正在重试给自己第 ${ownFloor.floor} 楼点赞（第 $attempt 次重试）…"
+                )
+                try {
+                    actions.like(ownFloor.pid)
+                    break
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Exception) {
+                    if (attempt < retryWaitsSec.size && isRateLimitError(e.message)) {
+                        var leftSec = retryWaitsSec[attempt]
+                        attempt++
+                        while (leftSec > 0) {
+                            onStatus("点赞触发频控，等待 ${leftSec}s 后自动重试（$attempt/${retryWaitsSec.size}）…")
+                            delay(1000L)
+                            leftSec--
+                        }
+                    } else {
+                        throw e
+                    }
+                }
+            }
             checkpoint(
                 record.copy(
                     step = Step.FINISHED,
@@ -184,9 +244,9 @@ internal suspend fun execute(
     }
 
     onStatus("正在复核目标吧经验变化…")
-    val after = actions.score()
+    val after = runCatching { withTimeoutOrNull(4500L) { actions.score() } }.getOrNull()
     val before = record.baseline
-    return if (before != null && after != null && after > before) {
+    val text = if (before != null && after != null && after > before) {
         "已完成 · 本吧经验 $before → $after（+${after - before}）"
     } else {
         "已完成回复与点赞" + when {
@@ -194,7 +254,19 @@ internal suspend fun execute(
             else -> "（当前经验 $after，暂未观察到增加）"
         }
     }
+    return SingleRunOutcome(message = text, skippedAlreadyPosted = false)
 }
+
+internal suspend fun execute(
+    initial: Record,
+    preview: Target,
+    uid: Long,
+    interval: Int,
+    actions: Actions,
+    skipIfAlreadyPosted: Boolean = true,
+    onStatus: (String) -> Unit = {},
+    save: (Record) -> Unit
+): String = executeWithOutcome(initial, preview, uid, interval, actions, skipIfAlreadyPosted, onStatus, save).message
 
 internal suspend fun executeBatch(
     tids: List<Long>,
@@ -202,7 +274,7 @@ internal suspend fun executeBatch(
     readRecord: (Long) -> Record,
     onThreadStart: (index: Int, total: Int, tid: Long) -> Unit = { _, _, _ -> },
     onWaitBetweenThreads: (index: Int, total: Int, tid: Long, remainSec: Long) -> Unit = { _, _, _, _ -> },
-    runSingle: suspend (tid: Long) -> String,
+    runSingle: suspend (tid: Long) -> SingleRunOutcome,
     onThreadResult: (tid: Long, ok: Boolean, message: String) -> Unit = { _, _, _ -> }
 ): BatchSummary {
     var succeeded = 0
@@ -233,14 +305,20 @@ internal suspend fun executeBatch(
         }
 
         onThreadStart(idx + 1, total, tid)
-        performedMutation = true
         try {
-            val summary = runSingle(tid)
-            succeeded++
-            onThreadResult(tid, true, summary)
+            val outcome = runSingle(tid)
+            if (outcome.skippedAlreadyPosted) {
+                alreadyDone++
+                onThreadResult(tid, true, outcome.message)
+            } else {
+                performedMutation = true
+                succeeded++
+                onThreadResult(tid, true, outcome.message)
+            }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (e: Exception) {
+            performedMutation = true
             failed++
             val msg = e.message ?: "执行失败，请检查网络后再试。"
             onThreadResult(tid, false, msg)
@@ -265,7 +343,11 @@ internal class ExperienceTask(context: Context) {
     private val previous = context.getSharedPreferences("thread_experience_nested_v2", Context.MODE_PRIVATE)
     private val configPrefs = context.getSharedPreferences("thread_experience_saved_list_v1", Context.MODE_PRIVATE)
 
-    fun today(): String = LocalDate.now(ZoneId.of("Asia/Shanghai")).toString()
+    private val beijingZone = ZoneId.of("Asia/Shanghai")
+
+    fun today(): String = LocalDate.now(beijingZone).toString()
+
+    fun todayStartEpochSec(): Long = LocalDate.now(beijingZone).atStartOfDay(beijingZone).toEpochSecond()
 
     fun loadSavedThreads(): List<SavedExpThread> {
         val raw = configPrefs.getString(KEY_THREADS, null) ?: return emptyList()
@@ -310,6 +392,18 @@ internal class ExperienceTask(context: Context) {
         configPrefs.edit().putInt(KEY_INTERVAL, seconds.coerceIn(1, 3600)).apply()
     }
 
+    fun loadBackgroundEnabled(): Boolean = configPrefs.getBoolean(KEY_BACKGROUND_ENABLED, true)
+
+    fun saveBackgroundEnabled(enabled: Boolean) {
+        configPrefs.edit().putBoolean(KEY_BACKGROUND_ENABLED, enabled).apply()
+    }
+
+    fun loadSkipPostedEnabled(): Boolean = configPrefs.getBoolean(KEY_SKIP_POSTED_ENABLED, true)
+
+    fun saveSkipPostedEnabled(enabled: Boolean) {
+        configPrefs.edit().putBoolean(KEY_SKIP_POSTED_ENABLED, enabled).apply()
+    }
+
     fun loadCachedUid(accountId: String): Long = configPrefs.getLong("uid_$accountId", 0L)
 
     fun saveCachedUid(accountId: String, uid: Long) {
@@ -322,7 +416,6 @@ internal class ExperienceTask(context: Context) {
         val rawStep = json.optString("step", Step.READY.name)
         val parentPid = json.optLong("parentPid", 0L)
         val completed = json.optInt("completed", 0).coerceIn(0, REPLY_COUNT)
-        // Migrate any legacy REPLY_PENDING / LIKE_PENDING records smoothly without blocking the user
         val step = when (rawStep) {
             Step.FINISHED.name -> Step.FINISHED
             Step.REPLIED.name, "LIKE_PENDING" -> if (parentPid > 0L) Step.REPLIED else Step.READY
@@ -385,22 +478,29 @@ internal class ExperienceTask(context: Context) {
         session: AccountVerifyResult,
         tid: Long,
         interval: Int,
+        skipIfAlreadyPosted: Boolean,
+        todayUserPostTids: Set<Long>,
         onTargetLoaded: (Target) -> Unit,
         onStatus: (String) -> Unit,
         onProgress: (Record) -> Unit
-    ): String = lock.withLock {
+    ): SingleRunOutcome = lock.withLock {
         val uid = session.uid
         val key = "$uid/$tid"
         val r = read(key)
+        val todayStart = todayStartEpochSec()
         onStatus("正在读取帖子 $tid 信息…")
-        val target = ThreadApi.inspect(tid)
+        val (target, firstPageRaw) = ThreadApi.inspectWithRaw(tid)
         onTargetLoaded(target)
-        execute(
+        executeWithOutcome(
             initial = r,
             preview = target,
             uid = uid,
             interval = interval,
+            skipIfAlreadyPosted = skipIfAlreadyPosted,
             actions = object : Actions {
+                override suspend fun checkAlreadyPostedToday(): String? =
+                    ThreadApi.checkAlreadyPostedToday(target, firstPageRaw, uid, todayStart, todayUserPostTids)
+
                 override suspend fun createComment() = ThreadApi.createComment(a, target, session.tbs, uid)
                 override suspend fun score() = ThreadApi.score(a, uid, target.fid)
                 override suspend fun verifyParent(pid: Long) = ThreadApi.verifyOwn(target, uid, pid)
@@ -417,6 +517,8 @@ internal class ExperienceTask(context: Context) {
     companion object {
         private const val KEY_THREADS = "saved_threads_json"
         private const val KEY_INTERVAL = "interval_seconds"
+        private const val KEY_BACKGROUND_ENABLED = "background_keep_alive"
+        private const val KEY_SKIP_POSTED_ENABLED = "skip_already_posted_today"
         private val lock = Mutex()
     }
 }

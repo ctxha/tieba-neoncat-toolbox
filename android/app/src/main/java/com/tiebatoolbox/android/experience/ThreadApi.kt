@@ -97,6 +97,11 @@ internal object ThreadApi {
         return readTarget(tid, raw)
     }
 
+    suspend fun inspectWithRaw(tid: Long): Pair<Target, ByteArray> {
+        val raw = page(tid, 1, reverse = false)
+        return readTarget(tid, raw) to raw
+    }
+
     private suspend fun page(tid: Long, number: Int, reverse: Boolean = false) = TiebaClient.postProto(
         "/c/f/pb/page",
         302001,
@@ -131,6 +136,73 @@ internal object ThreadApi {
         val recent = posts.filter { it.createdAt >= minTimeSec - 60L }
         val pool = recent.ifEmpty { posts }
         return pool.maxWithOrNull(compareBy<OwnComment> { it.floor }.thenBy { it.pid })
+    }
+
+    internal fun findOwnPostSinceFromPage(raw: ByteArray, t: Target, uid: Long, sinceEpochSec: Long): OwnComment? {
+        val response = ProtoFields(raw)
+        if (response.child(1).number(1) != 0L) return null
+        val posts = response.child(2).children(6).mapNotNull { ownComment(it, t, uid) }
+        return posts
+            .filter { it.createdAt >= sinceEpochSec }
+            .maxWithOrNull(compareBy<OwnComment> { it.createdAt }.thenBy { it.floor })
+    }
+
+    internal fun extractPostedTidsSinceFromUserPost(raw: ByteArray, sinceEpochSec: Long): Set<Long> {
+        val root = ProtoFields(raw)
+        if (root.child(1).number(1) != 0L) return emptySet()
+        val posted = LinkedHashSet<Long>()
+        for (item in root.child(2).children(1)) {
+            val tid = item.number(2)
+            if (tid <= 0L) continue
+            val itemTime = item.number(5)
+            for (sub in item.children(8)) {
+                val subTime = sub.number(2).takeIf { it > 0L } ?: itemTime
+                val pid = sub.number(4)
+                if (pid > 0L && subTime >= sinceEpochSec) {
+                    posted.add(tid)
+                    break
+                }
+            }
+        }
+        return posted
+    }
+
+    suspend fun fetchTodayPostedTids(uid: Long, todayStartSec: Long): Set<Long> {
+        if (uid <= 0L) return emptySet()
+        return try {
+            val raw = TiebaClient.postProto("/c/u/feed/userpost", 303002, ProtoFields.userPostRequest(uid, 1, 50))
+            extractPostedTidsSinceFromUserPost(raw, todayStartSec)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    suspend fun checkAlreadyPostedToday(
+        t: Target,
+        firstPageRaw: ByteArray,
+        uid: Long,
+        todayStartSec: Long,
+        todayUserPostTids: Set<Long>
+    ): String? {
+        if (t.tid in todayUserPostTids) {
+            return "今日已发过（检测到今日发言记录），已自动跳过"
+        }
+        findOwnPostSinceFromPage(firstPageRaw, t, uid, todayStartSec)?.let { own ->
+            return "今日已发过（第 ${own.floor} 楼），已自动跳过"
+        }
+        val descOwn = try {
+            findOwnPostSinceFromPage(page(t.tid, 1, reverse = true), t, uid, todayStartSec)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
+        if (descOwn != null) {
+            return "今日已发过（第 ${descOwn.floor} 楼），已自动跳过"
+        }
+        return null
     }
 
     suspend fun verifyOwn(t: Target, uid: Long, pid: Long): OwnComment {
@@ -394,8 +466,8 @@ internal object ThreadApi {
     }
 
     suspend fun score(a: TiebaAccount, uid: Long, fid: Long): Long? {
-        for (page in 1..20) {
-            if (page > 1) delay(180L)
+        for (page in 1..5) {
+            if (page > 1) delay(120L)
             val params = listOf(
                 "BDUSS" to a.bduss,
                 "_client_type" to "2",

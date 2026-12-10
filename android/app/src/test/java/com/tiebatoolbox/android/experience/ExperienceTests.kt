@@ -117,6 +117,26 @@ class ExperienceTests {
     }
 
     @Test
+    fun likeRateLimitAutomaticallyRetriesAndSucceeds() = runTest {
+        var likeCalls = 0
+        val api = object : Actions {
+            override suspend fun createComment(): OwnComment = own
+            override suspend fun score(): Long? = 100L
+            override suspend fun verifyParent(pid: Long): OwnComment = own
+            override suspend fun reply(parent: OwnComment) {}
+            override suspend fun like(pid: Long) {
+                likeCalls++
+                if (likeCalls < 3) throw IOException("您操作的太频繁了")
+            }
+        }
+        var progress = start.copy(step = Step.REPLIED, parentPid = 777, completed = 4)
+        execute(progress, t, 42, 1, api) { progress = it }
+        assertEquals(3, likeCalls)
+        assertEquals(Step.FINISHED, progress.step)
+        assertTrue(progress.liked)
+    }
+
+    @Test
     fun alreadyLikedRecordNeverLikesTwice() = runTest {
         val api = Fake()
         var progress = start.copy(step = Step.REPLIED, parentPid = 777, completed = 4, liked = true)
@@ -224,10 +244,38 @@ class ExperienceTests {
     }
 
     @Test
+    fun alreadyPostedTodaySkipsImmediatelyWithoutPostingOrLiking() = runTest {
+        val api = object : Actions {
+            val calls = mutableListOf<String>()
+            override suspend fun checkAlreadyPostedToday(): String {
+                calls += "checkPostedToday"
+                return "今日已发过（第 8 楼），已自动跳过"
+            }
+
+            override suspend fun createComment(): OwnComment {
+                calls += "create"
+                return own
+            }
+
+            override suspend fun score(): Long? = null
+            override suspend fun verifyParent(pid: Long): OwnComment = own
+            override suspend fun reply(parent: OwnComment) { calls += "reply" }
+            override suspend fun like(pid: Long) { calls += "like" }
+        }
+        var progress = start
+        val outcome = executeWithOutcome(progress, t, 42, 15, api, skipIfAlreadyPosted = true) { progress = it }
+        assertTrue(outcome.skippedAlreadyPosted)
+        assertTrue(outcome.message.contains("已自动跳过"))
+        assertEquals(Step.FINISHED, progress.step)
+        assertEquals(listOf("checkPostedToday"), api.calls)
+    }
+
+    @Test
     fun batchSkipsDoneContinuesOnThreadErrorAndStopsOnCaptcha() = runTest {
         val executed = mutableListOf<Long>()
+        val waitedFor = mutableListOf<Long>()
         val summary = executeBatch(
-            tids = listOf(1L, 2L, 3L, 4L, 5L),
+            tids = listOf(1L, 2L, 3L, 4L, 5L, 6L),
             interval = 1,
             readRecord = { tid ->
                 when (tid) {
@@ -235,18 +283,23 @@ class ExperienceTests {
                     else -> start
                 }
             },
+            onWaitBetweenThreads = { _, _, tid, _ -> waitedFor += tid },
             runSingle = { tid ->
                 executed += tid
                 when (tid) {
-                    2L -> throw IOException("帖子不存在或已删除")
-                    3L -> "已完成 · +4"
-                    4L -> throw IOException("贴吧要求安全验证，请先在贴吧官方 App 处理。")
-                    else -> "should not reach"
+                    2L -> SingleRunOutcome("今日已发过，已自动跳过", skippedAlreadyPosted = true)
+                    3L -> throw IOException("帖子不存在或已删除")
+                    4L -> SingleRunOutcome("已完成 · +4", skippedAlreadyPosted = false)
+                    5L -> throw IOException("贴吧要求安全验证，请先在贴吧官方 App 处理。")
+                    else -> SingleRunOutcome("should not reach")
                 }
             }
         )
-        assertEquals(listOf(2L, 3L, 4L), executed)
-        assertEquals(1, summary.alreadyDone)
+        assertEquals(listOf(2L, 3L, 4L, 5L), executed)
+        // Thread 2 was skipped without mutation, so thread 3 must NOT wait before starting!
+        assertFalse(3L in waitedFor)
+        assertTrue(4L in waitedFor)
+        assertEquals(2, summary.alreadyDone)
         assertEquals(1, summary.succeeded)
         assertEquals(2, summary.failed)
         assertTrue(summary.stoppedEarlyReason?.contains("安全验证") == true)
