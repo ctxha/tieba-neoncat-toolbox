@@ -68,7 +68,9 @@ data class BiliAccountStatus(
     val reward: BiliRewardStatus = BiliRewardStatus(),
     val stats: BiliLevelStats = BiliLevelStats(),
     val navCode: Int = 0,
-    val navMessage: String = ""
+    val navMessage: String = "",
+    val rewardCode: Int = 0,
+    val rewardMessage: String = ""
 )
 
 data class BiliVideoCandidate(
@@ -163,6 +165,21 @@ object BiliCookieParser {
         }
         return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
+
+    fun extractSetCookiePairs(setCookieHeaders: List<String>): String {
+        val map = LinkedHashMap<String, String>()
+        for (raw in setCookieHeaders) {
+            val pair = raw.substringBefore(';').trim()
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val k = pair.substring(0, eq).trim()
+            val v = pair.substring(eq + 1).trim()
+            if (k.isNotEmpty() && v.isNotEmpty() && !v.equals("deleted", ignoreCase = true)) {
+                map[k] = v
+            }
+        }
+        return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
 }
 
 object BiliHelpers {
@@ -222,12 +239,28 @@ object BiliHelpers {
             if (!timeStr.startsWith(todayPrefix)) continue
             when {
                 reason.contains("登录") -> login = true
-                reason.contains("观看") || reason.contains("播放") -> watch = true
+                reason.contains("观看") || reason.contains("播放") || reason.contains("看视频") -> watch = true
                 reason.contains("分享") -> share = true
                 reason.contains("投币") -> coin += delta.coerceAtLeast(0)
             }
         }
         return BiliRewardStatus(login = login, watch = watch, share = share, coinExp = coin.coerceAtMost(50))
+    }
+
+    fun selectShareCandidates(
+        candidates: List<BiliVideoCandidate>,
+        excludeFirstAid: Long?,
+        limit: Int = 6
+    ): List<BiliVideoCandidate> {
+        if (candidates.isEmpty() || limit <= 0) return emptyList()
+        if (excludeFirstAid == null) return candidates.take(limit)
+        val primary = candidates.filter { it.aid != excludeFirstAid }
+        val fallback = candidates.filter { it.aid == excludeFirstAid }
+        return (primary + fallback).take(limit)
+    }
+
+    fun isRetryableShareCode(code: Int): Boolean {
+        return code == 71000 || code == -403 || code == -404 || code == 10003 || code == 62002
     }
 }
 

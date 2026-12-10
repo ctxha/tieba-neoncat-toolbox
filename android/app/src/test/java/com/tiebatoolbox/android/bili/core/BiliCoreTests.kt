@@ -80,4 +80,47 @@ class BiliCoreTests {
         assertEquals(5, BiliExpConfig(targetCoins = 99).clamped().targetCoins)
         assertEquals(3, BiliExpConfig(targetCoins = 3).clamped().targetCoins)
     }
+
+    @Test
+    fun extractSetCookiePairsStripsAttributesAndDeleted() {
+        val headers = listOf(
+            "buvid3=AAA-BBB; Expires=Fri, 01 Jan 2027 00:00:00 GMT; Path=/; Domain=.bilibili.com",
+            "b_nut=1730000000; Path=/; Domain=.bilibili.com",
+            "expired_key=deleted; Path=/",
+            "empty_val=; Path=/"
+        )
+        val merged = BiliCookieParser.extractSetCookiePairs(headers)
+        assertEquals("AAA-BBB", BiliCookieParser.extractValue(merged, "buvid3"))
+        assertEquals("1730000000", BiliCookieParser.extractValue(merged, "b_nut"))
+        assertEquals("", BiliCookieParser.extractValue(merged, "expired_key"))
+        assertEquals("", BiliCookieParser.extractValue(merged, "empty_val"))
+    }
+
+    @Test
+    fun selectShareCandidatesAvoidsJustWatchedVideoFirst() {
+        val list = listOf(
+            BiliVideoCandidate(101L, "BV1aaaa111111", 1L, "v1", 1, false),
+            BiliVideoCandidate(102L, "BV1bbbb222222", 2L, "v2", 1, false),
+            BiliVideoCandidate(103L, "BV1cccc333333", 3L, "v3", 1, false)
+        )
+        val picked = BiliHelpers.selectShareCandidates(list, excludeFirstAid = 101L, limit = 3)
+        assertEquals(listOf(102L, 103L, 101L), picked.map { it.aid })
+    }
+
+    @Test
+    fun isRetryableShareCodeAllows403AndAlreadyShared() {
+        assertTrue(BiliHelpers.isRetryableShareCode(-403))
+        assertTrue(BiliHelpers.isRetryableShareCode(71000))
+        assertTrue(BiliHelpers.isRetryableShareCode(-404))
+        assertFalse(BiliHelpers.isRetryableShareCode(-101))
+    }
+
+    @Test
+    fun summarizeTodayExpLogRecognizesWatchWordingVariants() {
+        val entries = listOf(
+            Triple("2026-12-11 00:49:10", "每日看视频", 5)
+        )
+        val summary = BiliHelpers.summarizeTodayExpLog(entries, "2026-12-11")
+        assertTrue(summary.watch)
+    }
 }

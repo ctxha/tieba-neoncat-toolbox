@@ -13,16 +13,34 @@ import java.util.zip.GZIPInputStream
 
 object BiliExpClient {
     private const val API_BASE = "https://api.bilibili.com"
+    private const val ACCOUNT_REFERER = "https://account.bilibili.com/account/home"
     private const val UA =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    private data class HttpResponse(
+        val status: Int,
+        val body: String,
+        val setCookies: List<String>
+    )
+
+    private fun originFromReferer(referer: String): String {
+        return try {
+            val u = URL(referer)
+            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+            "${u.protocol}://${u.host}$portPart"
+        } catch (_: Exception) {
+            "https://www.bilibili.com"
+        }
+    }
 
     private fun httpRequest(
         url: String,
         cookie: String,
         method: String = "GET",
         form: Map<String, String>? = null,
-        referer: String = "https://www.bilibili.com/"
-    ): Pair<Int, String> {
+        referer: String = "https://www.bilibili.com/",
+        accept: String = "application/json, text/plain, */*"
+    ): HttpResponse {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 15_000
@@ -30,7 +48,10 @@ object BiliExpClient {
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", UA)
             setRequestProperty("Referer", referer)
-            setRequestProperty("Origin", "https://www.bilibili.com")
+            if (method.equals("POST", ignoreCase = true)) {
+                setRequestProperty("Origin", originFromReferer(referer))
+            }
+            setRequestProperty("Accept", accept)
             setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
             setRequestProperty("Accept-Encoding", "gzip")
             setRequestProperty("Cookie", cookie)
@@ -45,6 +66,9 @@ object BiliExpClient {
                 conn.outputStream.use { it.write(body) }
             }
             val code = conn.responseCode
+            val setCookies = conn.headerFields.entries
+                .filter { (k, _) -> k != null && k.equals("Set-Cookie", ignoreCase = true) }
+                .flatMap { it.value.orEmpty() }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = if (stream != null) {
                 val enc = conn.contentEncoding.orEmpty().lowercase()
@@ -60,7 +84,7 @@ object BiliExpClient {
                     out.toString("UTF-8")
                 }
             } else ""
-            return code to text
+            return HttpResponse(code, text, setCookies)
         } finally {
             conn.disconnect()
         }
@@ -73,38 +97,62 @@ object BiliExpClient {
         form: Map<String, String>? = null,
         referer: String = "https://www.bilibili.com/"
     ): JSONObject {
-        val (status, text) = httpRequest(url, cookie, method, form, referer)
-        if (status !in 200..299) {
-            throw IOException("HTTP $status 请求失败")
+        val resp = httpRequest(url, cookie, method, form, referer)
+        if (resp.status !in 200..299) {
+            throw IOException("HTTP ${resp.status} 请求失败")
         }
-        return JSONObject(text)
+        return JSONObject(resp.body)
     }
 
     private fun ensureDeviceCookies(cookie: String): String {
-        val hasB3 = BiliCookieParser.extractValue(cookie, "buvid3").isNotEmpty()
-        val hasB4 = BiliCookieParser.extractValue(cookie, "buvid4").isNotEmpty()
-        if (hasB3 && hasB4) return cookie
-        return try {
-            val res = requestJson("$API_BASE/x/frontend/finger/spi", cookie)
-            if (res.optInt("code", -1) == 0) {
-                val data = res.optJSONObject("data")
-                val b3 = data?.optString("b_3", "").orEmpty()
-                val b4 = data?.optString("b_4", "").orEmpty()
-                val extra = buildList {
-                    if (!hasB3 && b3.isNotEmpty()) add("buvid3=$b3")
-                    if (!hasB4 && b4.isNotEmpty()) add("buvid4=$b4")
-                }.joinToString("; ")
-                if (extra.isNotEmpty()) BiliCookieParser.mergeCookies(cookie, extra) else cookie
-            } else {
-                cookie
+        var current = cookie
+        val needHomeCookies = BiliCookieParser.extractValue(current, "buvid3").isEmpty() ||
+            BiliCookieParser.extractValue(current, "b_nut").isEmpty()
+        if (needHomeCookies) {
+            runCatching {
+                val resp = httpRequest(
+                    "https://www.bilibili.com/",
+                    current,
+                    accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                )
+                val harvested = BiliCookieParser.extractSetCookiePairs(resp.setCookies)
+                if (harvested.isNotEmpty()) {
+                    // Keep user's auth cookies authoritative while adding missing device cookies
+                    current = BiliCookieParser.mergeCookies(harvested, current)
+                }
             }
-        } catch (_: Exception) {
-            cookie
         }
+
+        val hasB3 = BiliCookieParser.extractValue(current, "buvid3").isNotEmpty()
+        val hasB4 = BiliCookieParser.extractValue(current, "buvid4").isNotEmpty()
+        if (!hasB3 || !hasB4) {
+            runCatching {
+                val res = requestJson("$API_BASE/x/frontend/finger/spi", current)
+                if (res.optInt("code", -1) == 0) {
+                    val data = res.optJSONObject("data")
+                    val b3 = data?.optString("b_3", "").orEmpty()
+                    val b4 = data?.optString("b_4", "").orEmpty()
+                    val extra = buildList {
+                        if (!hasB3 && b3.isNotEmpty()) add("buvid3=$b3")
+                        if (!hasB4 && b4.isNotEmpty()) add("buvid4=$b4")
+                    }.joinToString("; ")
+                    if (extra.isNotEmpty()) {
+                        current = BiliCookieParser.mergeCookies(current, extra)
+                    }
+                }
+            }
+        }
+
+        if (BiliCookieParser.extractValue(current, "b_nut").isEmpty()) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            current = BiliCookieParser.mergeCookies(current, "b_nut=$nowSec")
+        }
+        return current
     }
 
     suspend fun fetchStatus(cookie: String): BiliAccountStatus = withContext(Dispatchers.IO) {
-        val navRes = requestJson("$API_BASE/x/web-interface/nav", cookie)
+        val effectiveCookie = ensureDeviceCookies(cookie)
+        val navRes = requestJson("$API_BASE/x/web-interface/nav", effectiveCookie)
         val navCode = navRes.optInt("code", -1)
         val navData = navRes.optJSONObject("data")
         if (navCode != 0 || navData == null || !navData.optBoolean("isLogin", false)) {
@@ -115,13 +163,32 @@ object BiliExpClient {
             )
         }
 
-        val rewardRes = runCatching { requestJson("$API_BASE/x/member/web/exp/reward", cookie) }.getOrNull()
-        val todayCoinRes = runCatching { requestJson("$API_BASE/x/web-interface/coin/today/exp", cookie) }.getOrNull()
-        val logRes = runCatching { requestJson("$API_BASE/x/member/web/exp/log", cookie) }.getOrNull()
-
-        val rewardData = if (rewardRes != null && rewardRes.optInt("code", -1) == 0) {
+        val rewardRes = runCatching {
+            requestJson("$API_BASE/x/member/web/exp/reward", effectiveCookie, referer = ACCOUNT_REFERER)
+        }.getOrNull()
+        val rewardCode = rewardRes?.optInt("code", -1) ?: -1
+        val rewardMessage = rewardRes?.optString("message", "").orEmpty()
+        var rewardData = if (rewardRes != null && rewardCode == 0) {
             rewardRes.optJSONObject("data")
         } else null
+
+        // Fallback to legacy account reward endpoint if primary endpoint returned non-zero
+        var legacyRewardData: JSONObject? = null
+        if (rewardData == null) {
+            val legacyRes = runCatching {
+                requestJson("https://account.bilibili.com/home/reward", effectiveCookie, referer = ACCOUNT_REFERER)
+            }.getOrNull()
+            if (legacyRes != null && legacyRes.optInt("code", -1) == 0) {
+                legacyRewardData = legacyRes.optJSONObject("data")
+            }
+        }
+
+        val todayCoinRes = runCatching {
+            requestJson("$API_BASE/x/web-interface/coin/today/exp", effectiveCookie, referer = ACCOUNT_REFERER)
+        }.getOrNull()
+        val logRes = runCatching {
+            requestJson("$API_BASE/x/member/web/exp/log", effectiveCookie, referer = ACCOUNT_REFERER)
+        }.getOrNull()
 
         val todayCoinExp = if (todayCoinRes != null && todayCoinRes.optInt("code", -1) == 0) {
             todayCoinRes.optInt("data", 0)
@@ -146,16 +213,23 @@ object BiliExpClient {
         val logSummary = BiliHelpers.summarizeTodayExpLog(logEntries, BiliTime.todayBeijingDate())
 
         val rewardCoin = when {
-            rewardData == null -> 0
-            rewardData.has("coins") -> rewardData.optInt("coins", 0)
-            else -> rewardData.optInt("coin", 0)
+            rewardData != null && rewardData.has("coins") -> rewardData.optInt("coins", 0)
+            rewardData != null -> rewardData.optInt("coin", 0)
+            legacyRewardData != null -> legacyRewardData.optInt("coins_av", 0)
+            else -> 0
         }
         val coinExp = maxOf(rewardCoin, todayCoinExp, logSummary.coinExp).coerceIn(0, 50)
 
         val reward = BiliRewardStatus(
-            login = (rewardData?.optBoolean("login", false) == true) || logSummary.login,
-            watch = (rewardData?.optBoolean("watch", false) == true) || logSummary.watch,
-            share = (rewardData?.optBoolean("share", false) == true) || logSummary.share,
+            login = (rewardData?.optBoolean("login", false) == true) ||
+                (legacyRewardData?.optBoolean("login", false) == true) ||
+                logSummary.login,
+            watch = (rewardData?.optBoolean("watch", false) == true) ||
+                (legacyRewardData?.optBoolean("watch_av", false) == true) ||
+                logSummary.watch,
+            share = (rewardData?.optBoolean("share", false) == true) ||
+                (legacyRewardData?.optBoolean("share_av", false) == true) ||
+                logSummary.share,
             coinExp = coinExp
         )
 
@@ -173,22 +247,127 @@ object BiliExpClient {
             reward = reward,
             stats = stats,
             navCode = 0,
-            navMessage = "OK"
+            navMessage = "OK",
+            rewardCode = if (rewardData != null || legacyRewardData != null) 0 else rewardCode,
+            rewardMessage = if (rewardData != null || legacyRewardData != null) "OK" else rewardMessage
         )
     }
 
     private fun triggerDailyLogin(cookie: String): Boolean {
+        val htmlAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         val homeOk = runCatching {
-            val (code, _) = httpRequest("https://www.bilibili.com/", cookie)
-            code in 200..299
+            httpRequest("https://www.bilibili.com/", cookie, accept = htmlAccept).status in 200..299
+        }.getOrDefault(false)
+        val mobileOk = runCatching {
+            httpRequest("https://m.bilibili.com/", cookie, referer = "https://m.bilibili.com/", accept = htmlAccept).status in 200..299
+        }.getOrDefault(false)
+        val navOk = runCatching {
+            requestJson("$API_BASE/x/web-interface/nav", cookie).optInt("code", -1) == 0
         }.getOrDefault(false)
         val statOk = runCatching {
             requestJson("$API_BASE/x/web-interface/nav/stat", cookie).optInt("code", -1) == 0
         }.getOrDefault(false)
         val accOk = runCatching {
-            requestJson("$API_BASE/x/member/web/account", cookie).optInt("code", -1) == 0
+            requestJson("$API_BASE/x/member/web/account", cookie, referer = ACCOUNT_REFERER).optInt("code", -1) == 0
         }.getOrDefault(false)
-        return homeOk || statOk || accOk
+        val myInfoOk = runCatching {
+            requestJson("$API_BASE/x/space/myinfo", cookie, referer = "https://space.bilibili.com/").optInt("code", -1) == 0
+        }.getOrDefault(false)
+        val dynamicOk = runCatching {
+            requestJson(
+                "$API_BASE/x/polymer/web-dynamic/v1/feed/all?type=all",
+                cookie,
+                referer = "https://t.bilibili.com/"
+            ).optInt("code", -1) == 0
+        }.getOrDefault(false)
+        return homeOk || mobileOk || navOk || statOk || accOk || myInfoOk || dynamicOk
+    }
+
+    private fun reportWatchVideo(
+        v: BiliVideoCandidate,
+        mid: Long,
+        cookie: String,
+        csrf: String,
+        playedSeconds: Int
+    ): Pair<Boolean, String> {
+        val videoRef = "https://www.bilibili.com/video/${v.bvid}/"
+        val nowSec = System.currentTimeMillis() / 1000L
+
+        // Best-effort initial play click event (mirrors Bilibili Web player start)
+        runCatching {
+            requestJson(
+                "$API_BASE/x/click-interface/click/web/h5",
+                cookie,
+                method = "POST",
+                form = mapOf(
+                    "aid" to v.aid.toString(),
+                    "cid" to v.cid.toString(),
+                    "bvid" to v.bvid,
+                    "part" to "1",
+                    "mid" to mid.toString(),
+                    "ftime" to (nowSec - playedSeconds - 2).toString(),
+                    "stime" to (nowSec - playedSeconds).toString(),
+                    "type" to "3",
+                    "sub_type" to "0",
+                    "csrf" to csrf
+                ),
+                referer = videoRef
+            )
+        }
+
+        // 1. Report watch history (primary trigger for Bilibili daily +5 watch EXP)
+        val histResult = runCatching {
+            requestJson(
+                "$API_BASE/x/v2/history/report",
+                cookie,
+                method = "POST",
+                form = mapOf(
+                    "aid" to v.aid.toString(),
+                    "cid" to v.cid.toString(),
+                    "progress" to playedSeconds.toString(),
+                    "type" to "3",
+                    "platform" to "pc",
+                    "csrf" to csrf
+                ),
+                referer = videoRef
+            )
+        }
+        val histCode = histResult.getOrNull()?.optInt("code", -1) ?: -1
+        val histOk = histCode == 0
+
+        // 2. Also send web playback heartbeat so both server pipelines receive the watch signal
+        val hbResult = runCatching {
+            requestJson(
+                "$API_BASE/x/click-interface/web/heartbeat",
+                cookie,
+                method = "POST",
+                form = mapOf(
+                    "aid" to v.aid.toString(),
+                    "cid" to v.cid.toString(),
+                    "bvid" to v.bvid,
+                    "mid" to mid.toString(),
+                    "played_time" to playedSeconds.toString(),
+                    "real_played_time" to playedSeconds.toString(),
+                    "realtime" to playedSeconds.toString(),
+                    "start_ts" to (nowSec - playedSeconds).toString(),
+                    "type" to "3",
+                    "dt" to "2",
+                    "play_type" to "0",
+                    "csrf" to csrf
+                ),
+                referer = videoRef
+            )
+        }
+        val hbCode = hbResult.getOrNull()?.optInt("code", -1) ?: -1
+        val hbOk = hbCode == 0
+
+        val detail = buildString {
+            append("history:")
+            append(if (histOk) "OK" else histResult.exceptionOrNull()?.message ?: "code=$histCode")
+            append(", heartbeat:")
+            append(if (hbOk) "OK" else hbResult.exceptionOrNull()?.message ?: "code=$hbCode")
+        }
+        return (histOk || hbOk) to detail
     }
 
     private fun getCandidateVideos(
@@ -288,25 +467,31 @@ object BiliExpClient {
             "info",
             "账号 ${initial.uname} (Lv.${initial.stats.currentLevel}) · 硬币 ${"%.1f".format(initial.money)} · 今日已获 ${initial.stats.todayExp}/65 EXP"
         )
+        if (initial.rewardCode != 0) {
+            log("warn", "每日奖励状态接口返回异常 (${initial.rewardCode}: ${initial.rewardMessage})，已回退使用经验明细核验。")
+        }
 
         var reward = initial.reward
+        var loginConfirmed = reward.login
         var didWrite = false
         var coinsTossed = 0
+        var watchedAid: Long? = null
 
         // 1. Daily login (+5)
         if (!isCancelled()) {
             if (reward.login) {
                 log("success", "每日登录任务 (+5 经验) 已完成。")
             } else {
-                log("info", "每日登录尚未入账，正在主动触发…")
+                log("info", "每日登录尚未入账，正在主动触发主页/空间/动态接口…")
                 if (triggerDailyLogin(effectiveCookie)) didWrite = true
-                delay(900L)
+                delay(1400L)
                 val afterLogin = runCatching { fetchStatus(effectiveCookie) }.getOrNull()
                 if (afterLogin?.reward?.login == true) {
                     reward = afterLogin.reward
+                    loginConfirmed = true
                     log("success", "每日登录任务 (+5 经验) 已确认到账。")
                 } else {
-                    log("warn", "每日登录经验暂未实时入账，可能存在延迟。")
+                    log("warn", "每日登录经验暂未实时入账，零点前后 B 站常有数秒至数分钟结算延迟。")
                 }
             }
         }
@@ -324,78 +509,74 @@ object BiliExpClient {
             }
         }
 
-        // 2. Watch video (+5)
+        // 2. Watch video (+5): report both watch history + web heartbeat, verify credit, retry 2nd video if needed
         if (!isCancelled()) {
             when {
                 !cfg.enableWatch -> log("info", "已跳过观看视频任务（开关关闭）。")
                 reward.watch -> log("success", "每日观看视频任务 (+5 经验) 已完成。")
                 candidates.isNotEmpty() -> {
-                    val v = candidates[0]
-                    val videoRef = "https://www.bilibili.com/video/${v.bvid}/"
-                    log("info", "正在上报观看心跳：${v.bvid}")
-                    try {
-                        val nowSec = System.currentTimeMillis() / 1000L
-                        val hb = requestJson(
-                            "$API_BASE/x/click-interface/web/heartbeat",
-                            effectiveCookie,
-                            method = "POST",
-                            form = mapOf(
-                                "aid" to v.aid.toString(),
-                                "cid" to v.cid.toString(),
-                                "bvid" to v.bvid,
-                                "mid" to initial.mid.toString(),
-                                "played_time" to "15",
-                                "real_played_time" to "15",
-                                "realtime" to "15",
-                                "start_ts" to (nowSec - 15).toString(),
-                                "type" to "3",
-                                "dt" to "2",
-                                "play_type" to "0",
-                                "csrf" to account.csrf
-                            ),
-                            referer = videoRef
+                    val watchPool = candidates.take(2)
+                    var watchCredited = false
+                    var watchApiAccepted = false
+                    for ((idx, v) in watchPool.withIndex()) {
+                        if (isCancelled()) break
+                        val playedSec = if (idx == 0) 30 else 45
+                        watchedAid = v.aid
+                        log(
+                            "info",
+                            if (idx == 0) "正在上报观看历史与播放心跳：${v.bvid}"
+                            else "首次观看暂未实时入账，切换视频重试观看：${v.bvid}"
                         )
-                        if (hb.optInt("code", -1) == 0) {
+                        val (ok, detail) = reportWatchVideo(v, initial.mid, effectiveCookie, account.csrf, playedSec)
+                        if (ok) {
                             didWrite = true
-                            log("success", "观看心跳上报成功 (${v.bvid})，+5 经验。")
+                            watchApiAccepted = true
+                            delay(1200L)
+                            val afterWatch = runCatching { fetchStatus(effectiveCookie) }.getOrNull()
+                            if (afterWatch?.reward?.watch == true) {
+                                reward = afterWatch.reward
+                                if (!loginConfirmed && reward.login) {
+                                    loginConfirmed = true
+                                    log("success", "每日登录任务 (+5 经验) 已确认到账。")
+                                }
+                                watchCredited = true
+                                log("success", "观看视频成功并确认到账 (${v.bvid})，+5 经验。")
+                                break
+                            }
+                            if (idx + 1 < watchPool.size) {
+                                delay(1000L)
+                            }
                         } else {
-                            log("warn", "心跳返回 ${hb.optInt("code")}，尝试观看历史接口回退…")
-                            val hist = requestJson(
-                                "$API_BASE/x/v2/history/report",
-                                effectiveCookie,
-                                method = "POST",
-                                form = mapOf(
-                                    "aid" to v.aid.toString(),
-                                    "cid" to v.cid.toString(),
-                                    "progress" to "15",
-                                    "csrf" to account.csrf
-                                ),
-                                referer = videoRef
-                            )
-                            if (hist.optInt("code", -1) == 0) {
-                                didWrite = true
-                                log("success", "观看进度回退上报成功 (${v.bvid})，+5 经验。")
-                            } else {
-                                log("error", "观看任务失败 (${hist.optInt("code")}): ${hist.optString("message")}")
+                            log("warn", "观看上报失败 (${v.bvid}, $detail)")
+                            if (idx + 1 < watchPool.size) {
+                                delay(1000L)
                             }
                         }
-                    } catch (e: Exception) {
-                        log("error", "观看任务请求异常：${e.message}")
                     }
-                    delay(900L)
+                    if (!watchCredited && !isCancelled()) {
+                        if (watchApiAccepted) {
+                            log("warn", "观看历史与心跳均已上报，但 B 站暂未实时发放 +5 经验（可能处于零点延迟或账号已暂停观看历史，请稍后刷新查看）。")
+                        } else {
+                            log("error", "观看视频上报均未成功，请检查网络或重新登录 B 站。")
+                        }
+                    }
+                    if (!isCancelled() && (needShare || needCoins > 0)) {
+                        delay(1200L)
+                    }
                 }
             }
         }
 
-        // 3. Share video (+5)
+        // 3. Share video (+5): prefer a different video than the one just watched; skip & cool down on -403
         if (!isCancelled()) {
             when {
                 !cfg.enableShare -> log("info", "已跳过分享视频任务（开关关闭）。")
                 reward.share -> log("success", "每日分享视频任务 (+5 经验) 已完成。")
                 candidates.isNotEmpty() -> {
-                    val sharePool = candidates.take(3)
+                    val sharePool = BiliHelpers.selectShareCandidates(candidates, watchedAid, limit = 6)
                     var shareCode0 = false
                     var usedIdx = -1
+                    var consecutive403 = 0
                     for ((idx, v) in sharePool.withIndex()) {
                         if (isCancelled()) break
                         val videoRef = "https://www.bilibili.com/video/${v.bvid}/"
@@ -421,54 +602,84 @@ object BiliExpClient {
                                 didWrite = true
                                 shareCode0 = true
                                 usedIdx = idx
+                                consecutive403 = 0
                                 break
                             }
                             if (c == 71000) {
                                 log("warn", "${v.bvid} 今日已分享过，换下一个视频…")
-                                delay(700L)
+                                delay(800L)
+                                continue
+                            }
+                            if (c == -403) {
+                                consecutive403++
+                                if (consecutive403 >= 4) {
+                                    log("warn", "连续 4 个稿件分享均触发 B 站风控 (-403)，暂停分享以避免频繁请求（可在 B 站 App 手动分享任意视频完成）。")
+                                    break
+                                }
+                                log("warn", "${v.bvid} 分享触发单稿件风控 (-403)，冷却 1.5 秒后换下一个视频…")
+                                delay(1500L)
+                                continue
+                            }
+                            if (BiliHelpers.isRetryableShareCode(c)) {
+                                log("warn", "${v.bvid} 分享返回 ($c: ${res.optString("message")})，换下一个视频…")
+                                delay(900L)
                                 continue
                             }
                             log("error", "分享失败 ($c): ${res.optString("message")}")
                             break
                         } catch (e: Exception) {
-                            log("error", "分享请求异常：${e.message}")
-                            break
+                            log("error", "分享请求异常 (${v.bvid})：${e.message}")
+                            delay(900L)
+                            continue
                         }
                     }
                     if (shareCode0 && !isCancelled()) {
-                        delay(900L)
-                        var credited = runCatching { fetchStatus(effectiveCookie).reward.share }.getOrDefault(false)
+                        delay(1200L)
+                        var afterShare = runCatching { fetchStatus(effectiveCookie) }.getOrNull()
+                        var credited = afterShare?.reward?.share == true
                         if (credited) {
+                            reward = afterShare!!.reward
                             log("success", "分享视频成功并确认到账 (+5 经验)。")
                         } else {
-                            val fb = sharePool.getOrElse(usedIdx + 1) { sharePool[0] }
-                            log("info", "Web 分享未立即入账，使用 pc_client_normal 重试 (${fb.bvid})…")
-                            try {
-                                val r2 = requestJson(
-                                    "$API_BASE/x/web-interface/share/add",
-                                    effectiveCookie,
-                                    method = "POST",
-                                    form = mapOf(
-                                        "aid" to fb.aid.toString(),
-                                        "bvid" to fb.bvid,
-                                        "eab_x" to "2",
-                                        "ramval" to "0",
-                                        "source" to "pc_client_normal",
-                                        "ga" to "1",
-                                        "csrf" to account.csrf
-                                    ),
-                                    referer = "https://www.bilibili.com/video/${fb.bvid}/"
-                                )
-                                if (r2.optInt("code", -1) == 0) {
-                                    delay(900L)
-                                    credited = runCatching { fetchStatus(effectiveCookie).reward.share }.getOrDefault(false)
+                            val fallbackPool = sharePool.filterIndexed { i, _ -> i != usedIdx }.take(2)
+                            for (fb in fallbackPool) {
+                                if (isCancelled() || credited) break
+                                log("info", "Web 分享未立即入账，使用 pc_client_normal 重试 (${fb.bvid})…")
+                                val r2 = runCatching {
+                                    requestJson(
+                                        "$API_BASE/x/web-interface/share/add",
+                                        effectiveCookie,
+                                        method = "POST",
+                                        form = mapOf(
+                                            "aid" to fb.aid.toString(),
+                                            "bvid" to fb.bvid,
+                                            "eab_x" to "2",
+                                            "ramval" to "0",
+                                            "source" to "pc_client_normal",
+                                            "ga" to "1",
+                                            "csrf" to account.csrf
+                                        ),
+                                        referer = "https://www.bilibili.com/video/${fb.bvid}/"
+                                    )
+                                }.getOrNull()
+                                val c2 = r2?.optInt("code", -1) ?: -1
+                                if (c2 == 0) {
+                                    delay(1200L)
+                                    afterShare = runCatching { fetchStatus(effectiveCookie) }.getOrNull()
+                                    if (afterShare?.reward?.share == true) {
+                                        reward = afterShare.reward
+                                        credited = true
+                                        break
+                                    }
+                                } else if (c2 == -403) {
+                                    log("warn", "${fb.bvid} 备用分享也触发风控 (-403)，冷却 1.5 秒…")
+                                    delay(1500L)
                                 }
-                            } catch (_: Exception) {
                             }
                             if (credited) {
                                 log("success", "分享视频成功并确认到账 (+5 经验)。")
                             } else {
-                                log("warn", "分享接口返回成功，但 B 站 Web 风控暂未发放 +5 经验（属常见限制）。")
+                                log("warn", "分享接口返回成功，但 B 站 Web 风控暂未发放 +5 经验（属常见限制，可在 B 站 App 分享一次）。")
                             }
                         }
                     }
@@ -596,9 +807,12 @@ object BiliExpClient {
         }
 
         if (didWrite && !isCancelled()) {
-            delay(900L)
+            delay(1000L)
         }
         val finalStatus = runCatching { fetchStatus(effectiveCookie) }.getOrDefault(initial)
+        if (!loginConfirmed && finalStatus.reward.login) {
+            log("success", "每日登录任务 (+5 经验) 已确认到账。")
+        }
         val summary = "今日 ${finalStatus.stats.todayExp}/65 EXP · 本次投币 $coinsTossed 枚 · 余币 ${"%.1f".format(finalStatus.money)}"
         log("info", "执行完成：$summary")
 
