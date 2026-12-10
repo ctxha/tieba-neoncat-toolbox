@@ -25,6 +25,12 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
 import kotlin.coroutines.coroutineContext
 
+enum class SearchChannel(val label: String) {
+    TIEBA_ID("贴吧 ID"),
+    HOME_LINK("主页链接"),
+    USERNAME("用户名")
+}
+
 data class ResolvedAccount(
     val uid: Long,
     val portrait: String,
@@ -46,6 +52,77 @@ object TiebaClient {
     private val TIEBA_UID_PREFIX_REGEX =
         Regex("^(?:(?:贴吧\\s*id|tieba_?u?id)\\s*[:：=]?\\s*|id\\s*[:：=\\s]\\s*)(\\d{4,15})$", RegexOption.IGNORE_CASE)
     private val PURE_DIGITS_REGEX = Regex("^\\d{4,15}$")
+    private val DIGITS_AND_SPACES_REGEX = Regex("^[\\d\\s\\-]+$")
+    private val LABELED_TIEBA_ID_REGEX =
+        Regex("(?:贴吧\\s*id|tieba_?u?id|\\bid)\\s*[:：=#]?\\s*([0-9][0-9\\s\\-]{3,22})", RegexOption.IGNORE_CASE)
+    private val DIGIT_RUNS_REGEX = Regex("\\d+")
+    private val NON_DIGITS_REGEX = Regex("\\D+")
+    private val EMBEDDED_HOME_URL_REGEX =
+        Regex("(?:https?://)?tieba\\.baidu\\.com/home/main[^\\s\"'<>，。；、]*", RegexOption.IGNORE_CASE)
+    private val EMBEDDED_PORTRAIT_REGEX = Regex("tb\\.1\\.[A-Za-z0-9._-]+")
+
+    const val TIEBA_ID_MAX_CHARS = 50
+
+    fun extractTiebaIdDigits(input: String): String {
+        val trimmed = input.trim().take(TIEBA_ID_MAX_CHARS)
+        if (trimmed.isEmpty()) return ""
+        if (DIGITS_AND_SPACES_REGEX.matches(trimmed)) {
+            val joined = NON_DIGITS_REGEX.replace(trimmed, "")
+            if (joined.length in 4..15) return joined
+        }
+        val labeled = LABELED_TIEBA_ID_REGEX.find(trimmed)
+        if (labeled != null) {
+            val d = NON_DIGITS_REGEX.replace(labeled.groupValues[1], "")
+            if (d.length in 4..15) return d
+        }
+        var best = ""
+        for (m in DIGIT_RUNS_REGEX.findAll(trimmed)) {
+            val run = m.value
+            if (run.length in 4..15 && run.length > best.length) {
+                best = run
+            }
+        }
+        if (best.isNotEmpty()) return best
+        val allDigits = NON_DIGITS_REGEX.replace(trimmed, "")
+        if (allDigits.length in 4..15) return allDigits
+        return ""
+    }
+
+    fun parseTarget(input: String, channel: SearchChannel): Pair<String, String> {
+        val raw = input.trim()
+        return when (channel) {
+            SearchChannel.TIEBA_ID -> {
+                val digits = extractTiebaIdDigits(raw)
+                if (digits.isEmpty()) {
+                    throw IllegalArgumentException("未能从输入内容中提取到有效的数字贴吧 ID（4～15 位数字）。")
+                }
+                "tieba_uid_strict" to digits
+            }
+            SearchChannel.USERNAME -> {
+                if (raw.isBlank() || raw.length > 250 || raw.any { it.isISOControl() }) {
+                    throw IllegalArgumentException("请输入有效的百度用户名。")
+                }
+                "un" to raw
+            }
+            SearchChannel.HOME_LINK -> {
+                if (raw.isBlank()) {
+                    throw IllegalArgumentException("请粘贴贴吧个人主页链接或 tb. 开头 portrait。")
+                }
+                val urlMatch = EMBEDDED_HOME_URL_REGEX.find(raw)
+                if (urlMatch != null) {
+                    val found = urlMatch.value
+                    parseTarget(if (found.contains("://")) found else "https://$found")
+                } else {
+                    val pMatch = EMBEDDED_PORTRAIT_REGEX.find(raw)
+                    if (pMatch != null) {
+                        "id" to cleanPortrait(pMatch.value)
+                    } else {
+                        throw IllegalArgumentException("未识别到贴吧个人主页链接（tieba.baidu.com/home/main...）或 tb. 开头 portrait。")
+                    }
+                }
+            }
+        }
+    }
 
     fun parseTarget(input: String): Pair<String, String> {
         var value = input.trim()
@@ -256,13 +333,14 @@ object TiebaClient {
             throw IOException("请求失败。")
         }
 
-    suspend fun resolveAccount(input: String): ResolvedAccount {
-        val (parsedKey, value) = parseTarget(input)
+    suspend fun resolveAccount(input: String, channel: SearchChannel? = null): ResolvedAccount {
+        val (parsedKey, value) = if (channel != null) parseTarget(input, channel) else parseTarget(input)
         var lookupKey = parsedKey
         var portrait = if (lookupKey == "id" && value.startsWith("tb.")) cleanPortrait(value) else ""
         var uidHint = 0L
 
-        if (portrait.isEmpty() && lookupKey == "tieba_uid") {
+        if (portrait.isEmpty() && (lookupKey == "tieba_uid" || lookupKey == "tieba_uid_strict")) {
+            val strictTiebaId = lookupKey == "tieba_uid_strict"
             try {
                 val rawUid = postProto("/c/u/user/getUserByTiebaUid", 309702, ProtoFields.tiebaUidRequest(value))
                 val uidRoot = ProtoFields(rawUid)
@@ -279,6 +357,9 @@ object TiebaClient {
             } catch (_: Exception) {
             }
             if (portrait.isEmpty()) {
+                if (strictTiebaId) {
+                    throw IOException("未找到贴吧 ID「$value」对应的账号，请核对数字是否正确（如查询纯数字用户名请切换到「用户名」渠道）。")
+                }
                 // Fall back to Baidu username lookup if the digits were actually a numeric username.
                 lookupKey = "un"
             }

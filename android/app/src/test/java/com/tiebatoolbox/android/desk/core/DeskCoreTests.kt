@@ -44,6 +44,27 @@ class CoreTests {
         assertEquals("tieba_uid" to "3852603603", TiebaClient.parseTarget("tieba_uid=3852603603"))
         assertEquals("un" to "idv9th", TiebaClient.parseTarget("idv9th"))
         assertEquals("un" to "id123456", TiebaClient.parseTarget("id123456"))
+
+        // Explicit separated channels
+        assertEquals("3852603603", TiebaClient.extractTiebaIdDigits("Lv.12 贴吧ID：3852603603 (点击复制)"))
+        assertEquals("3852603603", TiebaClient.extractTiebaIdDigits("3852 6036 03"))
+        assertEquals("3852603603", TiebaClient.extractTiebaIdDigits("关注88 粉丝12 3852603603"))
+        assertEquals(
+            "tieba_uid_strict" to "3852603603",
+            TiebaClient.parseTarget("贴吧ID：3852603603 点击复制", SearchChannel.TIEBA_ID)
+        )
+        assertEquals(
+            "id" to "tb.1.abc",
+            TiebaClient.parseTarget("分享主页 https://tieba.baidu.com/home/main?id=tb.1.abc 看看", SearchChannel.HOME_LINK)
+        )
+        assertEquals(
+            "id" to "tb.1.abc",
+            TiebaClient.parseTarget("portrait是 tb.1.abc 哈", SearchChannel.HOME_LINK)
+        )
+        assertEquals(
+            "un" to "12345678",
+            TiebaClient.parseTarget("12345678", SearchChannel.USERNAME)
+        )
     }
 
     @Test

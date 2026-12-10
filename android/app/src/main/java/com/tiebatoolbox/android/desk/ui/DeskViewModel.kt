@@ -7,6 +7,7 @@ import com.tiebatoolbox.android.desk.core.ForumSortMode
 import com.tiebatoolbox.android.desk.core.PublicGrades
 import com.tiebatoolbox.android.desk.core.ReplyRecord
 import com.tiebatoolbox.android.desk.core.Reports
+import com.tiebatoolbox.android.desk.core.SearchChannel
 import com.tiebatoolbox.android.desk.core.TiebaClient
 import com.tiebatoolbox.android.desk.core.WorkbookReport
 import kotlinx.coroutines.CancellationException
@@ -28,6 +29,7 @@ enum class ViewTab { FORUMS, POSTS }
 
 data class DeskUiState(
     val targetInput: String = "",
+    val searchChannel: SearchChannel = SearchChannel.TIEBA_ID,
     val verifyGrades: Boolean = true,
     val isBusy: Boolean = false,
     val statusText: String = "就绪 — 输入主页链接、贴吧 ID 或用户名开始采集",
@@ -86,7 +88,25 @@ class DeskViewModel : ViewModel() {
     private var activeJob: Job? = null
 
     fun setTargetInput(value: String) {
-        _state.update { it.copy(targetInput = value) }
+        _state.update {
+            val capped = when (it.searchChannel) {
+                SearchChannel.TIEBA_ID -> value.take(TiebaClient.TIEBA_ID_MAX_CHARS)
+                SearchChannel.USERNAME -> value.take(60)
+                SearchChannel.HOME_LINK -> value.take(300)
+            }
+            it.copy(targetInput = capped)
+        }
+    }
+
+    fun setSearchChannel(channel: SearchChannel) {
+        _state.update {
+            val capped = when (channel) {
+                SearchChannel.TIEBA_ID -> it.targetInput.take(TiebaClient.TIEBA_ID_MAX_CHARS)
+                SearchChannel.USERNAME -> it.targetInput.take(60)
+                SearchChannel.HOME_LINK -> it.targetInput.take(300)
+            }
+            it.copy(searchChannel = channel, targetInput = capped)
+        }
     }
 
     fun setVerifyGrades(enabled: Boolean) {
@@ -153,9 +173,15 @@ class DeskViewModel : ViewModel() {
     fun startCollect() {
         if (activeJob?.isActive == true) return
         val input = _state.value.targetInput.trim()
+        val channel = _state.value.searchChannel
         val doGrades = _state.value.verifyGrades
         if (input.isEmpty()) {
-            _state.update { it.copy(statusText = "请输入个人主页链接、数字贴吧 ID、portrait 或百度用户名", statusTone = StatusTone.WARN) }
+            val msg = when (channel) {
+                SearchChannel.TIEBA_ID -> "请输入或粘贴包含数字贴吧 ID 的内容（限 50 字）"
+                SearchChannel.HOME_LINK -> "请粘贴贴吧个人主页链接或 tb. 开头 portrait"
+                SearchChannel.USERNAME -> "请输入百度用户名"
+            }
+            _state.update { it.copy(statusText = msg, statusTone = StatusTone.WARN) }
             return
         }
 
@@ -180,7 +206,7 @@ class DeskViewModel : ViewModel() {
             var currentPage = 1
 
             try {
-                val account = TiebaClient.resolveAccount(input)
+                val account = TiebaClient.resolveAccount(input, channel)
                 val safeLabel = account.displayName
                     .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
                     .take(24)
