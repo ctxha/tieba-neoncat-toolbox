@@ -1,0 +1,4 @@
+-keepattributes Signature,InnerClasses,EnclosingMethod
+-dontwarn org.w3c.dom.**
+-dontwarn javax.xml.**
+-keep class com.tiebatoolbox.android.sign.worker.DailySignWorker { *; }

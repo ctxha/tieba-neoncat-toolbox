@@ -1,0 +1,428 @@
+package com.tiebatoolbox.android.desk.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.tiebatoolbox.android.desk.core.ForumGroup
+import com.tiebatoolbox.android.desk.core.ForumSortMode
+import com.tiebatoolbox.android.desk.core.PublicGrades
+import com.tiebatoolbox.android.desk.core.ReplyRecord
+import com.tiebatoolbox.android.desk.core.Reports
+import com.tiebatoolbox.android.desk.core.TiebaClient
+import com.tiebatoolbox.android.desk.core.WorkbookReport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.InputStream
+import java.io.OutputStream
+
+enum class StatusTone { READY, BUSY, SUCCESS, WARN, ERROR }
+enum class ViewTab { FORUMS, POSTS }
+
+data class DeskUiState(
+    val targetInput: String = "",
+    val verifyGrades: Boolean = true,
+    val isBusy: Boolean = false,
+    val statusText: String = "就绪 — 输入主页链接、贴吧 ID 或用户名开始采集",
+    val statusTone: StatusTone = StatusTone.READY,
+    val records: List<ReplyRecord> = emptyList(),
+    val groups: List<ForumGroup> = emptyList(),
+    val tab: ViewTab = ViewTab.FORUMS,
+    val sortMode: ForumSortMode = ForumSortMode.BY_LEVEL,
+    val searchQuery: String = "",
+    val selectedForum: String? = null, // null = all, "" = missing forum
+    val onlyMissing: Boolean = false,
+    val fileLabel: String = "贴吧公开回复",
+    val currentPortrait: String? = null,
+    val datasetGeneration: Int = 0
+) {
+    val totalCount: Int get() = records.size
+    val forumCount: Int get() = groups.count { it.name.isNotEmpty() }
+    val gradedCount: Int get() = groups.sumOf { it.gradedCount }
+    val missingCount: Int get() = totalCount - gradedCount
+    val gradeRateText: String
+        get() = if (totalCount > 0) String.format("%.1f%%", gradedCount * 100.0 / totalCount) else ""
+
+    val visibleGroups: List<ForumGroup>
+        get() {
+            val term = searchQuery.trim()
+            return groups.filter { g ->
+                (selectedForum == null || g.name == selectedForum) &&
+                    (term.isEmpty() ||
+                        g.displayName.contains(term, ignoreCase = true) ||
+                        g.replies.any { it.content.contains(term, ignoreCase = true) })
+            }
+        }
+
+    val visibleReplies: List<ReplyRecord>
+        get() {
+            val term = searchQuery.trim()
+            return groups
+                .asSequence()
+                .filter { selectedForum == null || it.name == selectedForum }
+                .flatMap { it.replies.asSequence() }
+                .filter { r ->
+                    (!onlyMissing || !r.hasGrade) &&
+                        (term.isEmpty() ||
+                            r.displayForum.contains(term, ignoreCase = true) ||
+                            r.content.contains(term, ignoreCase = true) ||
+                            r.title.contains(term, ignoreCase = true))
+                }
+                .toList()
+        }
+}
+
+class DeskViewModel : ViewModel() {
+    private val _state = MutableStateFlow(DeskUiState())
+    val state: StateFlow<DeskUiState> = _state.asStateFlow()
+
+    private var activeJob: Job? = null
+
+    fun setTargetInput(value: String) {
+        _state.update { it.copy(targetInput = value) }
+    }
+
+    fun setVerifyGrades(enabled: Boolean) {
+        _state.update { it.copy(verifyGrades = enabled) }
+    }
+
+    fun setTab(tab: ViewTab) {
+        _state.update { it.copy(tab = tab) }
+    }
+
+    fun setSortMode(mode: ForumSortMode) {
+        _state.update {
+            if (it.sortMode == mode) it
+            else it.copy(
+                sortMode = mode,
+                groups = Reports.groups(it.records, mode),
+                statusText = "已切换为「${mode.label}」（导出 Excel 同步按此排序）"
+            )
+        }
+    }
+
+    fun setSearchQuery(query: String) {
+        _state.update { it.copy(searchQuery = query) }
+    }
+
+    fun setSelectedForum(forumName: String?) {
+        _state.update { it.copy(selectedForum = forumName) }
+    }
+
+    fun setOnlyMissing(only: Boolean) {
+        _state.update { it.copy(onlyMissing = only) }
+    }
+
+    fun openForumDetail(forumName: String) {
+        _state.update {
+            it.copy(
+                tab = ViewTab.POSTS,
+                selectedForum = forumName,
+                searchQuery = "",
+                onlyMissing = false
+            )
+        }
+    }
+
+    fun returnToAllForums() {
+        _state.update {
+            it.copy(
+                tab = ViewTab.FORUMS,
+                selectedForum = null,
+                searchQuery = "",
+                onlyMissing = false
+            )
+        }
+    }
+
+    fun stopTask() {
+        val job = activeJob
+        if (job != null && job.isActive) {
+            _state.update { it.copy(statusText = "正在停止并保留已采集记录…", statusTone = StatusTone.WARN) }
+            job.cancel()
+        }
+    }
+
+    fun startCollect() {
+        if (activeJob?.isActive == true) return
+        val input = _state.value.targetInput.trim()
+        val doGrades = _state.value.verifyGrades
+        if (input.isEmpty()) {
+            _state.update { it.copy(statusText = "请输入个人主页链接、数字贴吧 ID、portrait 或百度用户名", statusTone = StatusTone.WARN) }
+            return
+        }
+
+        activeJob = viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isBusy = true,
+                    statusText = "正在识别账号…",
+                    statusTone = StatusTone.BUSY,
+                    records = emptyList(),
+                    groups = emptyList(),
+                    searchQuery = "",
+                    selectedForum = null,
+                    onlyMissing = false,
+                    tab = ViewTab.FORUMS,
+                    datasetGeneration = it.datasetGeneration + 1
+                )
+            }
+            val collected = ArrayList<ReplyRecord>()
+            val seenIds = HashSet<String>()
+            val pageSignatures = HashSet<String>()
+            var currentPage = 1
+
+            try {
+                val account = TiebaClient.resolveAccount(input)
+                val safeLabel = account.displayName
+                    .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
+                    .take(24)
+                    .ifBlank { "贴吧公开回复" }
+                _state.update {
+                    it.copy(
+                        currentPortrait = account.portrait,
+                        fileLabel = "${safeLabel}_公开回复",
+                        statusText = "已识别账号：${account.displayName}，正在读取第 1 页…"
+                    )
+                }
+
+                val grades = if (doGrades) {
+                    PublicGrades(concurrency = 3) { checked, found ->
+                        _state.update {
+                            it.copy(statusText = "第 $currentPage 页 · 已核验 $checked 条，补到等级 $found 条")
+                        }
+                    }
+                } else null
+
+                while (true) {
+                    coroutineContext.ensureActive()
+                    _state.update {
+                        it.copy(statusText = "正在读取第 $currentPage 页，已取得 ${collected.size} 条回复…")
+                    }
+                    val fetchStart = System.currentTimeMillis()
+                    val batch = TiebaClient.fetchUserPostPage(account, currentPage, rn = 50)
+                    if (batch.pageKeys.isNotEmpty()) {
+                        val sig = batch.pageKeys.sorted().joinToString(",")
+                        if (!pageSignatures.add(sig) && batch.hasMore) {
+                            break
+                        }
+                    }
+                    val added = batch.rows.filter { seenIds.add(it.pid) }
+                    val finalBatch = if (doGrades && grades != null && added.isNotEmpty()) {
+                        grades.fill(added, account.portrait)
+                    } else {
+                        added
+                    }
+                    if (finalBatch.isNotEmpty()) {
+                        collected.addAll(finalBatch)
+                        val snapshot = collected.toList()
+                        val grouped = Reports.groups(snapshot, _state.value.sortMode)
+                        _state.update {
+                            it.copy(
+                                records = snapshot,
+                                groups = grouped,
+                                statusText = "第 $currentPage 页完成，累计 ${snapshot.size} 条回复（${grouped.count { g -> g.name.isNotEmpty() }} 个吧）"
+                            )
+                        }
+                    }
+                    if (!batch.hasMore) break
+                    currentPage++
+                    val elapsed = System.currentTimeMillis() - fetchStart
+                    val waitMs = 550L - elapsed
+                    if (waitMs > 0L) delay(waitMs)
+                }
+
+                val finalList = collected.toList()
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        records = finalList,
+                        groups = Reports.groups(finalList, it.sortMode),
+                        statusText = "采集完成，共 ${finalList.size} 条回复，可右上角导出 Excel 或 CSV",
+                        statusTone = StatusTone.SUCCESS
+                    )
+                }
+            } catch (_: CancellationException) {
+                val partial = collected.toList()
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        records = partial,
+                        groups = Reports.groups(partial, it.sortMode),
+                        statusText = "已停止采集，保留 ${partial.size} 条记录可供查看和导出",
+                        statusTone = StatusTone.WARN
+                    )
+                }
+            } catch (e: Exception) {
+                val partial = collected.toList()
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        records = partial,
+                        groups = Reports.groups(partial, it.sortMode),
+                        statusText = "采集未完成：${e.message ?: "未知错误"}",
+                        statusTone = StatusTone.ERROR
+                    )
+                }
+            }
+        }
+    }
+
+    fun recheckGrades() {
+        if (activeJob?.isActive == true) return
+        val current = _state.value.records
+        if (current.isEmpty()) {
+            _state.update { it.copy(statusText = "当前没有可补查等级的记录，请先采集或打开 CSV", statusTone = StatusTone.WARN) }
+            return
+        }
+        val portrait = _state.value.currentPortrait
+        activeJob = viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isBusy = true,
+                    statusText = "正在从公开原帖补查缺失等级…",
+                    statusTone = StatusTone.BUSY
+                )
+            }
+            val working = current.toMutableList()
+            try {
+                val checker = PublicGrades(concurrency = 3) { checked, found ->
+                    _state.update { it.copy(statusText = "已核验 $checked 条原帖，补到等级 $found 条") }
+                }
+                var start = 0
+                while (start < working.size) {
+                    coroutineContext.ensureActive()
+                    val end = minOf(start + 50, working.size)
+                    val updatedSlice = checker.fill(working.subList(start, end).toList(), portrait)
+                    for (i in updatedSlice.indices) {
+                        working[start + i] = updatedSlice[i]
+                    }
+                    val snap = working.toList()
+                    _state.update { it.copy(records = snap, groups = Reports.groups(snap, it.sortMode)) }
+                    start = end
+                }
+                val doneList = working.toList()
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        records = doneList,
+                        groups = Reports.groups(doneList, it.sortMode),
+                        statusText = "补查完成，现有 ${doneList.count { r -> r.hasGrade }}/${doneList.size} 条包含有效吧等级",
+                        statusTone = StatusTone.SUCCESS
+                    )
+                }
+            } catch (_: CancellationException) {
+                val snap = working.toList()
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        records = snap,
+                        groups = Reports.groups(snap, it.sortMode),
+                        statusText = "已停止补查，已核验结果已保留",
+                        statusTone = StatusTone.WARN
+                    )
+                }
+            } catch (e: Exception) {
+                val snap = working.toList()
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        records = snap,
+                        groups = Reports.groups(snap, it.sortMode),
+                        statusText = "补查未完成：${e.message ?: "未知错误"}",
+                        statusTone = StatusTone.ERROR
+                    )
+                }
+            }
+        }
+    }
+
+    fun importCsv(inputProvider: () -> InputStream?, displayName: String) {
+        if (activeJob?.isActive == true) return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, statusText = "正在读取 CSV…", statusTone = StatusTone.BUSY) }
+            try {
+                val loaded = withContext(Dispatchers.IO) {
+                    val stream = inputProvider() ?: throw IllegalStateException("无法打开所选文件。")
+                    stream.use { Reports.readCsv(it) }
+                }
+                val baseName = displayName.substringBeforeLast('.').ifBlank { "贴吧公开回复" }
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        records = loaded,
+                        groups = Reports.groups(loaded, it.sortMode),
+                        fileLabel = baseName,
+                        currentPortrait = null,
+                        searchQuery = "",
+                        selectedForum = null,
+                        onlyMissing = false,
+                        tab = ViewTab.FORUMS,
+                        datasetGeneration = it.datasetGeneration + 1,
+                        statusText = "已打开 $displayName（${loaded.size} 条回复）",
+                        statusTone = StatusTone.SUCCESS
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        statusText = "打开失败：${e.message ?: "文件格式无法识别"}",
+                        statusTone = StatusTone.ERROR
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportCsv(outputProvider: () -> OutputStream?, onDone: (String) -> Unit = {}) {
+        val snapshot = _state.value.records
+        if (snapshot.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val out = outputProvider() ?: throw IllegalStateException("无法写入目标文件。")
+                    out.use { Reports.writeDetailCsv(snapshot, it, includeLevel = true) }
+                }
+                val msg = "已导出 ${snapshot.size} 条回复为 CSV"
+                _state.update { it.copy(statusText = msg, statusTone = StatusTone.SUCCESS) }
+                onDone(msg)
+            } catch (e: Exception) {
+                _state.update { it.copy(statusText = "导出 CSV 失败：${e.message}", statusTone = StatusTone.ERROR) }
+            }
+        }
+    }
+
+    fun exportExcel(
+        templateProvider: () -> InputStream,
+        outputProvider: () -> OutputStream?,
+        onDone: (String) -> Unit = {}
+    ) {
+        val snapshot = _state.value.records
+        val sortMode = _state.value.sortMode
+        if (snapshot.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { it.copy(statusText = "正在生成 Excel 工作簿（${sortMode.shortLabel}）…", statusTone = StatusTone.BUSY) }
+            try {
+                withContext(Dispatchers.IO) {
+                    val out = outputProvider() ?: throw IllegalStateException("无法写入目标文件。")
+                    templateProvider().use { tpl ->
+                        out.use { WorkbookReport.save(tpl, snapshot, it, sortMode) }
+                    }
+                }
+                val msg = "已导出 ${snapshot.size} 条回复至 Excel（${sortMode.label}）"
+                _state.update { it.copy(statusText = msg, statusTone = StatusTone.SUCCESS) }
+                onDone(msg)
+            } catch (e: Exception) {
+                _state.update { it.copy(statusText = "导出 Excel 失败：${e.message}", statusTone = StatusTone.ERROR) }
+            }
+        }
+    }
+}

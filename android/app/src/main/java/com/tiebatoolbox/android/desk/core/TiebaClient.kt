@@ -1,0 +1,663 @@
+package com.tiebatoolbox.android.desk.core
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
+import kotlin.coroutines.coroutineContext
+
+data class ResolvedAccount(
+    val uid: Long,
+    val portrait: String,
+    val displayName: String
+)
+
+data class PageBatch(
+    val hasMore: Boolean,
+    val rows: List<ReplyRecord>,
+    val pageKeys: List<String>
+)
+
+object TiebaClient {
+    private const val WEB_SITE = "https://tieba.baidu.com"
+    private const val APP_SITE = "https://tiebac.baidu.com"
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private const val BOUNDARY = "-*endfield-"
+    private val TIEBA_UID_PREFIX_REGEX =
+        Regex("^(?:(?:贴吧\\s*id|tieba_?u?id)\\s*[:：=]?\\s*|id\\s*[:：=\\s]\\s*)(\\d{4,15})$", RegexOption.IGNORE_CASE)
+    private val PURE_DIGITS_REGEX = Regex("^\\d{4,15}$")
+
+    fun parseTarget(input: String): Pair<String, String> {
+        var value = input.trim()
+        var key = "un"
+        if (value.startsWith("tieba.baidu.com/", ignoreCase = true)) {
+            value = "https://$value"
+        }
+        if (value.contains("://")) {
+            val uri = try {
+                URI(value)
+            } catch (_: Exception) {
+                throw IllegalArgumentException("请粘贴贴吧网页版个人主页链接，或输入贴吧 ID、百度用户名。")
+            }
+            val host = uri.host ?: ""
+            val path = (uri.path ?: "").trimEnd('/')
+            if (host != "tieba.baidu.com" || (uri.scheme != "https" && uri.scheme != "http") || path != "/home/main") {
+                throw IllegalArgumentException("请粘贴贴吧网页版个人主页链接，或输入贴吧 ID、百度用户名。")
+            }
+            val queryParams = parseQuery(uri.rawQuery ?: "")
+            val idVal = queryParams["id"]
+            if (!idVal.isNullOrBlank()) {
+                key = "id"
+                value = idVal
+            } else {
+                key = "un"
+                value = queryParams["un"] ?: ""
+            }
+        } else if (value.startsWith("tb.")) {
+            key = "id"
+        } else {
+            val prefixed = TIEBA_UID_PREFIX_REGEX.matchEntire(value)
+            if (prefixed != null) {
+                key = "tieba_uid"
+                value = prefixed.groupValues[1]
+            } else if (PURE_DIGITS_REGEX.matches(value)) {
+                key = "tieba_uid"
+            }
+        }
+        if (value.isBlank() || value.length > 250 || value.any { it.isISOControl() }) {
+            throw IllegalArgumentException("请输入个人主页链接、贴吧 ID 或百度用户名。")
+        }
+        return key to value
+    }
+
+    private fun parseQuery(rawQuery: String): Map<String, String> {
+        if (rawQuery.isBlank()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val idx = pair.indexOf('=')
+            val k = if (idx >= 0) pair.substring(0, idx) else pair
+            val v = if (idx >= 0) pair.substring(idx + 1) else ""
+            map[URLDecoder.decode(k, "UTF-8")] = URLDecoder.decode(v, "UTF-8")
+        }
+        return map
+    }
+
+    private fun cleanPortrait(raw: String): String {
+        val cleaned = raw.trim().substringBefore('?')
+        return if (cleaned.startsWith("tb.")) cleaned else ""
+    }
+
+    private fun JSONObject.safeString(key: String): String {
+        if (isNull(key)) return ""
+        val v = optString(key, "")
+        return if (v == "null") "" else v
+    }
+
+    private fun readStreamBytes(stream: InputStream, encoding: String?): ByteArray {
+        val wrapped = when {
+            encoding.equals("gzip", ignoreCase = true) -> GZIPInputStream(stream)
+            encoding.equals("deflate", ignoreCase = true) -> InflaterInputStream(stream)
+            else -> stream
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        wrapped.use { s ->
+            while (true) {
+                val r = s.read(buf)
+                if (r < 0) break
+                out.write(buf, 0, r)
+                if (out.size() > 8 * 1024 * 1024) throw IOException("响应体积超出限制。")
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private suspend fun getJson(url: String): JSONObject = withContext(Dispatchers.IO) {
+        val retries = intArrayOf(1500, 3500)
+        var attempt = 0
+        while (true) {
+            coroutineContext.ensureActive()
+            var delayMs = 0
+            try {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15000
+                    readTimeout = 20000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    setRequestProperty("Accept", "application/json, text/plain, */*")
+                    setRequestProperty("Accept-Encoding", "gzip, deflate")
+                    setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code == 429 || code >= 500) {
+                        if (attempt < retries.size) {
+                            delayMs = retries[attempt]
+                        } else if (code == 429) {
+                            throw IOException("贴吧限制了访问（HTTP 429），请稍后再试。")
+                        }
+                    }
+                    if (delayMs == 0) {
+                        if (code == 403) throw IOException("贴吧限制了访问（HTTP 403），请稍后再试。")
+                        if (code !in 200..299) throw IOException("请求失败（HTTP $code）。")
+                        val bytes = readStreamBytes(conn.inputStream, conn.contentEncoding)
+                        val text = String(bytes, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                        if (!text.startsWith("{")) throw IOException("贴吧返回了验证页面或其他非数据页面。")
+                        return@withContext JSONObject(text)
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                if (attempt >= retries.size || e.message?.contains("验证页面") == true || e.message?.contains("HTTP 403") == true) {
+                    throw e
+                }
+                delayMs = retries[attempt]
+            }
+            if (delayMs > 0) delay(delayMs.toLong())
+            attempt++
+        }
+        @Suppress("UNREACHABLE_CODE")
+        throw IOException("请求失败。")
+    }
+
+    internal suspend fun postProto(path: String, cmd: Int, payload: ByteArray, timeoutMs: Int = 18000): ByteArray =
+        withContext(Dispatchers.IO) {
+            val prefix = "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"data\"; filename=\"file\"\r\n\r\n"
+                .toByteArray(Charsets.US_ASCII)
+            val suffix = "\r\n--$BOUNDARY--\r\n".toByteArray(Charsets.US_ASCII)
+            val body = ByteArray(prefix.size + payload.size + suffix.size)
+            System.arraycopy(prefix, 0, body, 0, prefix.size)
+            System.arraycopy(payload, 0, body, prefix.size, payload.size)
+            System.arraycopy(suffix, 0, body, prefix.size + payload.size, suffix.size)
+
+            val retries = intArrayOf(1200, 3000)
+            var attempt = 0
+            while (true) {
+                coroutineContext.ensureActive()
+                var delayMs = 0
+                try {
+                    val conn = (URL("$APP_SITE$path?cmd=$cmd").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = timeoutMs
+                        readTimeout = timeoutMs
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", USER_AGENT)
+                        setRequestProperty("Content-Type", "multipart/form-data; boundary=$BOUNDARY")
+                        setRequestProperty("x_bd_data_type", "protobuf")
+                        setRequestProperty("Accept-Encoding", "gzip, deflate")
+                    }
+                    try {
+                        conn.outputStream.use { it.write(body) }
+                        val code = conn.responseCode
+                        if (code == 429 || code >= 500) {
+                            if (attempt < retries.size) {
+                                delayMs = retries[attempt]
+                            } else if (code == 429) {
+                                throw IOException("贴吧限制了访问（HTTP 429），请稍后再试。")
+                            }
+                        }
+                        if (delayMs == 0) {
+                            if (code == 403 || code == 401 || code in 300..399) {
+                                throw IOException("贴吧限制了访问（HTTP $code），请稍后再试。")
+                            }
+                            if (code !in 200..299) throw IOException("请求失败（HTTP $code）。")
+                            val raw = readStreamBytes(conn.inputStream, conn.contentEncoding)
+                            if (raw.isEmpty()) throw IOException("贴吧未返回数据，请稍后再试。")
+                            val ct = conn.contentType ?: ""
+                            if (raw[0] == '<'.code.toByte() || ct.contains("text/html", ignoreCase = true)) {
+                                throw IOException("贴吧返回了验证页面或其他非数据页面。")
+                            }
+                            return@withContext raw
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: IOException) {
+                    if (attempt >= retries.size ||
+                        e.message?.contains("限制了访问") == true ||
+                        e.message?.contains("验证页面") == true
+                    ) {
+                        throw e
+                    }
+                    delayMs = retries[attempt]
+                }
+                if (delayMs > 0) delay(delayMs.toLong())
+                attempt++
+            }
+            @Suppress("UNREACHABLE_CODE")
+            throw IOException("请求失败。")
+        }
+
+    suspend fun resolveAccount(input: String): ResolvedAccount {
+        val (parsedKey, value) = parseTarget(input)
+        var lookupKey = parsedKey
+        var portrait = if (lookupKey == "id" && value.startsWith("tb.")) cleanPortrait(value) else ""
+        var uidHint = 0L
+
+        if (portrait.isEmpty() && lookupKey == "tieba_uid") {
+            try {
+                val rawUid = postProto("/c/u/user/getUserByTiebaUid", 309702, ProtoFields.tiebaUidRequest(value))
+                val uidRoot = ProtoFields(rawUid)
+                if (uidRoot.child(1).number(1) == 0L) {
+                    val u = uidRoot.child(2).child(1)
+                    val p = cleanPortrait(u.text(5))
+                    if (p.isNotBlank()) {
+                        portrait = p
+                        uidHint = u.number(2)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+            if (portrait.isEmpty()) {
+                // Fall back to Baidu username lookup if the digits were actually a numeric username.
+                lookupKey = "un"
+            }
+        }
+
+        if (portrait.isEmpty()) {
+            try {
+                val panel = getJson("$WEB_SITE/home/get/panel?$lookupKey=${URLEncoder.encode(value, "UTF-8")}")
+                val data = panel.optJSONObject("data")
+                if (panel.optInt("no", -1) == 0 && data != null) {
+                    val p = cleanPortrait(data.safeString("portrait"))
+                    if (p.isNotBlank()) portrait = p
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+
+        if (portrait.isEmpty() && lookupKey == "un") {
+            val uj = getJson("$WEB_SITE/i/sys/user_json?un=${URLEncoder.encode(value, "UTF-8")}&ie=utf-8")
+            val creator = uj.optJSONObject("creator")
+            val p = cleanPortrait(
+                creator?.safeString("portrait").orEmpty()
+                    .ifBlank { creator?.safeString("itieba_portrait").orEmpty() }
+            )
+            if (p.isNotBlank()) {
+                portrait = p
+                uidHint = uj.optLong("id", 0L).takeIf { it > 0L } ?: (creator?.optLong("id", 0L) ?: 0L)
+            }
+        }
+
+        if (portrait.isBlank()) {
+            throw IOException("未能识别账号，请确认主页链接、贴吧 ID 或百度用户名是否正确。")
+        }
+
+        val rawProf = postProto("/c/u/user/profile", 303012, ProtoFields.profileRequest(portrait))
+        val root = ProtoFields(rawProf)
+        val err = root.child(1)
+        if (err.number(1) != 0L) {
+            throw IOException("贴吧返回错误 ${err.number(1)} ${err.text(2)}")
+        }
+        val user = root.child(2).child(1)
+        val privPost = user.child(45).number(4)
+        if (privPost != 0L && privPost != 1L) {
+            throw IOException("该账号的发言列表未公开。")
+        }
+        val uid = user.number(2).takeIf { it > 0L } ?: uidHint
+        if (uid <= 0L) {
+            throw IOException("未能识别账号编号，请确认主页链接、贴吧 ID 或用户名是否正确。")
+        }
+        val displayName = user.text(4).ifBlank { user.text(3).ifBlank { value } }
+        return ResolvedAccount(uid = uid, portrait = portrait, displayName = displayName)
+    }
+
+    suspend fun fetchUserPostPage(account: ResolvedAccount, page: Int, rn: Int = 50): PageBatch {
+        val raw = postProto("/c/u/feed/userpost", 303002, ProtoFields.userPostRequest(account.uid, page, rn))
+        val root = ProtoFields(raw)
+        val err = root.child(1)
+        val errNo = err.number(1)
+        if (errNo != 0L) {
+            val errMsg = err.text(2)
+            if (listOf("隐藏", "隐私", "未公开", "无权限").any { errMsg.contains(it) }) {
+                throw IOException("该账号的发言列表未公开。")
+            }
+            throw IOException("贴吧返回错误 $errNo $errMsg")
+        }
+        val observed = Reports.nowBeijing()
+        val dataNode = root.child(2)
+        val rows = ArrayList<ReplyRecord>()
+        val keys = ArrayList<String>()
+
+        for (item in dataNode.children(1)) {
+            val tid = item.number(2)
+            val topPid = item.number(3)
+            val fname = item.text(6)
+            var title = item.text(7)
+            if (title.startsWith("回复：")) title = title.substring(3)
+            val nameShow = item.text(35).ifBlank { item.text(10).ifBlank { account.displayName } }
+            val portrait = cleanPortrait(item.text(19)).ifBlank {
+                if (item.number(18) == account.uid) account.portrait else ""
+            }
+            for (sub in item.children(8)) {
+                val pid = sub.number(4)
+                val nested = sub.number(3) == 1L
+                val typeCode = if (nested) "3" else "2"
+                keys.add("$typeCode/$tid/$pid")
+                if (tid <= 0L || pid <= 0L) continue
+                if (portrait.isNotEmpty() && portrait != account.portrait) continue
+
+                val subTime = sub.number(2).takeIf { it > 0L } ?: item.number(5)
+                val body = StringBuilder()
+                for (ab in sub.children(1)) {
+                    val abType = ab.number(1)
+                    val abText = ab.text(2)
+                    val abLink = ab.text(3)
+                    val abSrc = ab.text(4)
+                    val abUn = ab.text(5)
+                    when {
+                        abSrc.isNotEmpty() -> body.append("[图片]").append(abSrc)
+                        abType == 1L -> {
+                            body.append(abText)
+                            if (abLink.isNotEmpty() && abLink != abText) body.append(' ').append(abLink)
+                        }
+                        abType == 2L || abType == 11L -> body.append(abText.ifEmpty { "[表情]" })
+                        abType == 5L -> body.append("[视频]").append(abLink.ifEmpty { abText })
+                        abType == 10L -> body.append("[语音]")
+                        else -> {
+                            val s = abText.ifEmpty { abUn }
+                            body.append(s.ifEmpty { "[内容片段 $abType]" })
+                        }
+                    }
+                }
+                val url = if (nested) {
+                    "$WEB_SITE/p/$tid?pid=$pid&cid=$pid#$pid"
+                } else {
+                    "$WEB_SITE/p/$tid?pid=$pid&cid=0#$pid"
+                }
+                rows.add(
+                    ReplyRecord(
+                        pid = pid.toString(),
+                        type = if (nested) "楼中楼" else "楼层回复",
+                        time = Reports.formatEpochBeijing(subTime),
+                        author = nameShow,
+                        forum = fname,
+                        title = title,
+                        content = body.toString(),
+                        url = url,
+                        level = "",
+                        levelSource = "主页未提供有效吧等级",
+                        observedAt = observed
+                    )
+                )
+            }
+        }
+        return PageBatch(hasMore = rows.isNotEmpty(), rows = rows, pageKeys = keys)
+    }
+}
+
+class PublicGrades(
+    private val concurrency: Int = 3,
+    private val onProgress: (checked: Int, found: Int) -> Unit = { _, _ -> }
+) {
+    private data class CachedGrade(val grade: String, val verifiedAt: String)
+
+    private val mutex = Mutex()
+    private val forumCache = HashMap<String, CachedGrade>()
+    private val forumMisses = HashMap<String, Int>()
+    private val forumMissReason = HashMap<String, String>()
+    private var nextSlotMs = 0L
+    private var pausedReason: String? = null
+    private var checkedRows = 0
+    private var foundRows = 0
+    private var networkFailures = 0
+
+    companion object {
+        private const val MAX_PROBES_PER_FORUM = 6
+        private const val DISPATCH_SPACING_MS = 180L
+    }
+
+    private fun cacheKey(row: ReplyRecord, portrait: String?): String? {
+        val forum = row.forum.trim()
+        if (forum.isEmpty()) return null
+        val authorKey = if (!portrait.isNullOrBlank()) portrait else row.author.trim()
+        if (authorKey.isEmpty()) return null
+        return "$authorKey\u0000$forum"
+    }
+
+    private suspend fun waitDispatchSlot() {
+        val waitMs = mutex.withLock {
+            val now = System.currentTimeMillis()
+            val delayNeed = (nextSlotMs - now).coerceAtLeast(0L)
+            nextSlotMs = maxOf(now, nextSlotMs) + DISPATCH_SPACING_MS
+            delayNeed
+        }
+        if (waitMs > 0L) delay(waitMs)
+    }
+
+    private data class LookupOutcome(
+        val grade: String,
+        val reason: String,
+        val fixedUrl: String? = null
+    )
+
+    private fun matchProto(
+        body: ByteArray,
+        tid: Long,
+        pid: Long,
+        nested: Boolean,
+        row: ReplyRecord,
+        portrait: String?
+    ): LookupOutcome {
+        val root = ProtoFields(body)
+        val err = root.child(1)
+        if (err.number(1) != 0L) {
+            val msg = err.text(2)
+            if (listOf("验证", "登录", "访问频繁", "请求过于频繁", "权限").any { msg.contains(it) }) {
+                throw SecurityException("原帖访问受限（服务代码 ${err.number(1)}），本次已停止查询等级")
+            }
+            return LookupOutcome("", "原帖未提供回复（服务代码 ${err.number(1)}）")
+        }
+        val data = root.child(2)
+        if (data.child(5).number(1) != tid || data.child(6).text(2) != row.forum.trim()) {
+            return LookupOutcome("", "未核实到相同的原帖和贴吧")
+        }
+        val fixedUrl = if (nested) {
+            val parentFloorPid = data.child(3).number(1)
+            if (parentFloorPid > 0L && parentFloorPid != pid) {
+                "https://tieba.baidu.com/p/$tid?pid=$parentFloorPid&cid=$pid#$pid"
+            } else null
+        } else null
+        for (item in data.children(if (nested) 4 else 3)) {
+            if (item.number(1) != pid) continue
+            val author = item.child(if (nested) 7 else 23)
+            val authorId = item.number(if (nested) 4 else 19)
+            if (authorId != 0L && author.number(2) != 0L && author.number(2) != authorId) {
+                return LookupOutcome("", "原帖作者编号不一致", fixedUrl)
+            }
+            val same = if (!portrait.isNullOrBlank()) {
+                author.text(5).substringBefore('?') == portrait
+            } else {
+                row.author.isNotEmpty() && (row.author == author.text(4) || row.author == author.text(3))
+            }
+            if (!same) return LookupOutcome("", "未核实到同一作者", fixedUrl)
+            val grade = author.number(23)
+            if (grade <= 0L || grade > Int.MAX_VALUE) return LookupOutcome("", "原帖未提供有效的吧等级", fixedUrl)
+            val now = Reports.nowBeijing()
+            return LookupOutcome(grade.toString(), "公开原帖作者等级，复核于 $now（北京时间）", fixedUrl)
+        }
+        return LookupOutcome("", "原帖中未找到该回复 ID", fixedUrl)
+    }
+
+    private suspend fun lookupRow(row: ReplyRecord, portrait: String?): LookupOutcome {
+        val tid = try {
+            val u = URI(row.url)
+            if (u.host != "tieba.baidu.com" || u.path == null || !u.path.startsWith("/p/")) 0L
+            else u.path.substring(3).toLongOrNull() ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+        val pid = row.pid.toLongOrNull() ?: 0L
+        if (tid <= 0L || pid <= 0L) return LookupOutcome("", "缺少可核实的帖子或回复编号")
+        val nested = row.type == "楼中楼"
+        val raw = TiebaClient.postProto("/c/f/pb/floor", 302002, ProtoFields.floorRequest(tid, pid, nested), 12000)
+        return matchProto(raw, tid, pid, nested, row, portrait)
+    }
+
+    suspend fun fill(records: List<ReplyRecord>, portrait: String?): List<ReplyRecord> = coroutineScope {
+        val result = records.toMutableList()
+        val pendingByGroup = LinkedHashMap<String?, MutableList<Int>>()
+        var ungroupedIdx = 0
+
+        for (i in result.indices) {
+            if (result[i].hasGrade) continue
+            val key = cacheKey(result[i], portrait)
+            val mapKey = key ?: "\u0001${ungroupedIdx++}"
+            pendingByGroup.getOrPut(mapKey) { ArrayList() }.add(i)
+        }
+        if (pendingByGroup.isEmpty()) return@coroutineScope result
+
+        val gate = Semaphore(concurrency.coerceIn(1, 6))
+        val jobs = pendingByGroup.entries.map { (mapKey, indices) ->
+            val realKey = if (mapKey != null && !mapKey.startsWith("\u0001")) mapKey else null
+            // Prefer floor replies over nested subposts for higher single-probe hit rate
+            val ordered = if (indices.size > 1) {
+                indices.sortedBy { if (result[it].type == "楼中楼") 1 else 0 }
+            } else {
+                indices
+            }
+            async(Dispatchers.IO) {
+                gate.withPermit {
+                    for (idx in ordered) {
+                        val row = result[idx]
+                        try {
+                            coroutineContext.ensureActive()
+                        } catch (_: CancellationException) {
+                            result[idx] = row.copy(levelSource = "已停止，尚未核验原帖")
+                            continue
+                        }
+
+                        var hit: CachedGrade? = null
+                        var currentPaused: String? = null
+                        var skippedReason: String? = null
+                        mutex.withLock {
+                            currentPaused = pausedReason
+                            if (realKey != null) {
+                                hit = forumCache[realKey]
+                                if (hit == null && (forumMisses[realKey] ?: 0) >= MAX_PROBES_PER_FORUM) {
+                                    skippedReason = forumMissReason[realKey]
+                                }
+                            }
+                        }
+
+                        if (hit != null) {
+                            val h = hit!!
+                            result[idx] = row.copy(
+                                level = h.grade,
+                                levelSource = "公开原帖作者等级（同吧复用，复核于 ${h.verifiedAt} 北京时间）"
+                            )
+                            val (c, f) = mutex.withLock { checkedRows++; foundRows++; checkedRows to foundRows }
+                            onProgress(c, f)
+                            continue
+                        }
+                        if (currentPaused != null) {
+                            result[idx] = row.copy(levelSource = currentPaused!!)
+                            continue
+                        }
+                        if (skippedReason != null) {
+                            result[idx] = row.copy(levelSource = "${skippedReason}（同吧已跳过重复核验）")
+                            val (c, f) = mutex.withLock { checkedRows++; checkedRows to foundRows }
+                            onProgress(c, f)
+                            continue
+                        }
+
+                        var newGrade = ""
+                        var newReason = row.levelSource
+                        var newUrl = row.url
+                        var countMiss = false
+                        try {
+                            waitDispatchSlot()
+                            val pausedNow = mutex.withLock { pausedReason }
+                            if (pausedNow != null) {
+                                result[idx] = row.copy(levelSource = pausedNow)
+                                continue
+                            }
+                            val verifiedAt = Reports.nowBeijing()
+                            val outcome = lookupRow(row, portrait)
+                            newGrade = outcome.grade
+                            newReason = outcome.reason
+                            if (outcome.fixedUrl != null) newUrl = outcome.fixedUrl
+                            mutex.withLock {
+                                networkFailures = 0
+                                if (newGrade.isNotEmpty()) {
+                                    if (realKey != null) forumCache[realKey] = CachedGrade(newGrade, verifiedAt)
+                                } else if (pausedReason == null) {
+                                    countMiss = true
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            result[idx] = row.copy(levelSource = "已停止，尚未核验原帖")
+                            continue
+                        } catch (e: SecurityException) {
+                            val msg = e.message ?: "原帖访问受限，本次已停止查询等级"
+                            newReason = mutex.withLock { if (pausedReason == null) pausedReason = msg; pausedReason!! }
+                        } catch (e: IOException) {
+                            val msg = e.message ?: "访问原帖时发生网络错误"
+                            if (msg.contains("限制了访问") || msg.contains("验证页面")) {
+                                newReason = mutex.withLock {
+                                    if (pausedReason == null) pausedReason = "${msg}，本次已停止查询等级"
+                                    pausedReason!!
+                                }
+                            } else {
+                                newReason = msg
+                                mutex.withLock { networkFailures++ }
+                            }
+                        } catch (_: Exception) {
+                            newReason = "原帖未返回可识别的回复数据"
+                            mutex.withLock { networkFailures++ }
+                        }
+
+                        result[idx] = row.copy(url = newUrl, level = newGrade, levelSource = newReason)
+                        val (c, f) = mutex.withLock {
+                            if (networkFailures >= 4 && pausedReason == null) {
+                                pausedReason = "原帖查询连续失败，本次已暂停核验"
+                            }
+                            if (countMiss && realKey != null) {
+                                forumMisses[realKey] = (forumMisses[realKey] ?: 0) + 1
+                                forumMissReason[realKey] = newReason
+                            }
+                            checkedRows++
+                            if (newGrade.isNotEmpty()) foundRows++
+                            checkedRows to foundRows
+                        }
+                        onProgress(c, f)
+                    }
+                }
+            }
+        }
+        jobs.awaitAll()
+        result
+    }
+}
