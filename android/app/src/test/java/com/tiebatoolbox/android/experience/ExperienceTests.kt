@@ -117,7 +117,7 @@ class ExperienceTests {
     }
 
     @Test
-    fun likeRateLimitAutomaticallyRetriesAndSucceeds() = runTest {
+    fun failedSelfLikeSkipsImmediatelyAndCompletesReplies() = runTest {
         var likeCalls = 0
         val api = object : Actions {
             override suspend fun createComment(): OwnComment = own
@@ -126,14 +126,37 @@ class ExperienceTests {
             override suspend fun reply(parent: OwnComment) {}
             override suspend fun like(pid: Long) {
                 likeCalls++
-                if (likeCalls < 3) throw IOException("您操作的太频繁了")
+                throw IOException("您操作的太频繁了")
             }
         }
-        var progress = start.copy(step = Step.REPLIED, parentPid = 777, completed = 4)
-        execute(progress, t, 42, 1, api) { progress = it }
-        assertEquals(3, likeCalls)
+        var progress = start
+        val summary = execute(progress, t, 42, 1, api) { progress = it }
+        assertEquals(1, likeCalls)
         assertEquals(Step.FINISHED, progress.step)
-        assertTrue(progress.liked)
+        assertEquals(4, progress.completed)
+        assertFalse(progress.liked)
+        assertTrue(summary.contains("自赞已跳过"))
+    }
+
+    @Test
+    fun batchPrioritizesPendingRepliesBeforeRepliedThreads() = runTest {
+        val order = mutableListOf<Long>()
+        executeBatch(
+            tids = listOf(10L, 20L, 30L),
+            interval = 0,
+            readRecord = { tid ->
+                when (tid) {
+                    10L -> start.copy(step = Step.REPLIED, parentPid = 111, completed = 4)
+                    20L -> start.copy(step = Step.READY, completed = 0)
+                    else -> start.copy(step = Step.READY, completed = 2, parentPid = 333)
+                }
+            },
+            runSingle = { tid ->
+                order += tid
+                SingleRunOutcome("ok")
+            }
+        )
+        assertEquals(listOf(20L, 30L, 10L), order)
     }
 
     @Test

@@ -83,13 +83,15 @@ internal object ExperienceRunner {
     }
 
     private fun persistCurrentThreads(items: List<ExpThreadItem>) {
+        val todayStr = task.today()
         task.saveThreads(
             items.map {
                 SavedExpThread(
                     tid = it.tid,
                     forum = it.forum,
                     title = it.title,
-                    lastMessage = it.lastMessage
+                    lastMessage = it.lastMessage,
+                    lastMessageDay = todayStr
                 )
             }
         )
@@ -241,6 +243,16 @@ internal object ExperienceRunner {
     private fun launchExecution(account: TiebaAccount, tids: List<Long>, interval: Int) {
         val keepBackground = _state.value.backgroundEnabled
         val skipPosted = _state.value.skipPostedEnabled
+        // Mark busy synchronously before launching coroutine to prevent double-tap duplicate runs
+        _state.update {
+            it.copy(
+                isBusy = true,
+                isRunningTask = true,
+                activeTid = null,
+                statusText = "正在启动任务…",
+                statusTone = ExpStatusTone.BUSY
+            )
+        }
         val fgsReady = if (keepBackground) {
             ExperienceForegroundService.start(
                 appContext,
@@ -259,9 +271,6 @@ internal object ExperienceRunner {
             var finishNotice = ""
             _state.update {
                 it.copy(
-                    isBusy = true,
-                    isRunningTask = true,
-                    activeTid = null,
                     statusText = "正在校验贴吧账号会话…",
                     statusTone = ExpStatusTone.BUSY
                 )
@@ -349,7 +358,7 @@ internal object ExperienceRunner {
                                 statusTone = ExpStatusTone.BUSY
                             )
                         }
-                        if (keepBackground) ExperienceForegroundService.update(appContext, title, line, force = true)
+                        if (keepBackground) ExperienceForegroundService.update(appContext, title, line, force = false)
                     },
                     runSingle = { tid ->
                         task.runForThread(

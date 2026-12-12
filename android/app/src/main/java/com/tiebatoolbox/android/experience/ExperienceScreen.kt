@@ -725,7 +725,11 @@ private fun ExperienceThreadCard(
                             if (item.forum.isNotBlank()) append(item.forum).append("吧 · ")
                             append("帖号 ").append(item.tid)
                             append(" · 回复 ").append(completed).append("/").append(REPLY_COUNT)
-                            if (item.record.liked || step == Step.FINISHED) append(" · 已自赞")
+                            if (item.record.liked) {
+                                append(" · 已自赞")
+                            } else if (step == Step.FINISHED) {
+                                append(" · 自赞跳过")
+                            }
                         },
                         fontSize = 11.5.sp,
                         color = NeonColors.Muted,

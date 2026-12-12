@@ -33,7 +33,8 @@ internal data class SavedExpThread(
     val tid: Long,
     val forum: String = "",
     val title: String = "",
-    val lastMessage: String = ""
+    val lastMessage: String = "",
+    val lastMessageDay: String = ""
 )
 
 internal data class SingleRunOutcome(
@@ -184,60 +185,43 @@ internal suspend fun executeWithOutcome(
         }
     }
 
+    var likeSkippedReason: String? = null
     if (record.step == Step.REPLIED) {
-        check(record.parentPid > 0) { "缺少本轮本人新评论编号，无法点赞。" }
-        if (!record.liked) {
-            val ownFloor = cachedParent?.takeIf { it.pid == record.parentPid }
-                ?: actions.verifyParent(record.parentPid).also { cachedParent = it }
-            check(
-                ownFloor.uid == uid &&
-                    ownFloor.pid == record.parentPid &&
-                    ownFloor.tid == preview.tid &&
-                    ownFloor.fid == preview.fid &&
-                    ownFloor.floor > 1
-            ) { "本人新评论楼层状态异常，无法点赞。" }
-            if (record.sentAt > 0) {
-                val coolRemain = (2500L - (System.currentTimeMillis() - record.sentAt)).coerceIn(0L, 2500L)
-                if (coolRemain > 0L) {
-                    onStatus("回复已完成，稍候 ${((coolRemain + 999L) / 1000L)}s 后给自己点赞…")
-                    delay(coolRemain)
-                }
-            }
-            val retryWaitsSec = intArrayOf(8, 18, 30)
-            var attempt = 0
-            while (true) {
-                onStatus(
-                    if (attempt == 0) "正在给自己第 ${ownFloor.floor} 楼的评论点赞（仅 1 次）…"
-                    else "正在重试给自己第 ${ownFloor.floor} 楼点赞（第 $attempt 次重试）…"
+        if (!record.liked && record.parentPid > 0L) {
+            try {
+                val ownFloor = cachedParent?.takeIf { it.pid == record.parentPid }
+                    ?: actions.verifyParent(record.parentPid).also { cachedParent = it }
+                check(
+                    ownFloor.uid == uid &&
+                        ownFloor.pid == record.parentPid &&
+                        ownFloor.tid == preview.tid &&
+                        ownFloor.fid == preview.fid &&
+                        ownFloor.floor > 1
+                ) { "本人新评论楼层状态异常" }
+                onStatus("正在给自己第 ${ownFloor.floor} 楼的评论点赞（失败自动跳过）…")
+                actions.like(ownFloor.pid)
+                checkpoint(
+                    record.copy(
+                        step = Step.FINISHED,
+                        pid = ownFloor.pid,
+                        floor = ownFloor.floor,
+                        liked = true,
+                        sentAt = System.currentTimeMillis()
+                    )
                 )
-                try {
-                    actions.like(ownFloor.pid)
-                    break
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (e: Exception) {
-                    if (attempt < retryWaitsSec.size && isRateLimitError(e.message)) {
-                        var leftSec = retryWaitsSec[attempt]
-                        attempt++
-                        while (leftSec > 0) {
-                            onStatus("点赞触发频控，等待 ${leftSec}s 后自动重试（$attempt/${retryWaitsSec.size}）…")
-                            delay(1000L)
-                            leftSec--
-                        }
-                    } else {
-                        throw e
-                    }
-                }
-            }
-            checkpoint(
-                record.copy(
-                    step = Step.FINISHED,
-                    pid = ownFloor.pid,
-                    floor = ownFloor.floor,
-                    liked = true,
-                    sentAt = System.currentTimeMillis()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                likeSkippedReason = (e.message ?: "点赞受限").take(40)
+                onStatus("自赞未成功（$likeSkippedReason），已直接跳过并继续后续回复…")
+                checkpoint(
+                    record.copy(
+                        step = Step.FINISHED,
+                        liked = false,
+                        sentAt = System.currentTimeMillis()
+                    )
                 )
-            )
+            }
         } else {
             checkpoint(record.copy(step = Step.FINISHED))
         }
@@ -246,8 +230,14 @@ internal suspend fun executeWithOutcome(
     onStatus("正在复核目标吧经验变化…")
     val after = runCatching { withTimeoutOrNull(4500L) { actions.score() } }.getOrNull()
     val before = record.baseline
+    val skipSuffix = if (likeSkippedReason != null) "，自赞未成功已跳过（$likeSkippedReason）" else ""
     val text = if (before != null && after != null && after > before) {
-        "已完成 · 本吧经验 $before → $after（+${after - before}）"
+        "已完成 · 本吧经验 $before → $after（+${after - before}$skipSuffix）"
+    } else if (likeSkippedReason != null) {
+        "已完成回复（自赞已跳过：$likeSkippedReason）" + when {
+            after == null || before == null -> " · 经验待核对"
+            else -> " · 当前经验 $after"
+        }
     } else {
         "已完成回复与点赞" + when {
             after == null || before == null -> "（经验暂不可读，到账待核对）"
@@ -284,13 +274,14 @@ internal suspend fun executeBatch(
     var performedMutation = false
 
     val total = tids.size
-    for ((idx, tid) in tids.withIndex()) {
+    val (finishedTids, runnableTids) = tids.partition { readRecord(it).step == Step.FINISHED }
+    alreadyDone = finishedTids.size
+    // Prioritize threads that still need replies (READY) before already-replied threads (REPLIED)
+    val orderedTids = runnableTids.sortedBy { tid ->
+        if (readRecord(tid).step == Step.READY) 0 else 1
+    }
+    for ((idx, tid) in orderedTids.withIndex()) {
         coroutineContext.ensureActive()
-        val rec = readRecord(tid)
-        if (rec.step == Step.FINISHED) {
-            alreadyDone++
-            continue
-        }
 
         if (performedMutation && interval > 0) {
             var leftMs = interval * 1000L
@@ -359,12 +350,14 @@ internal class ExperienceTask(context: Context) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val tid = obj.optLong("tid", 0L)
                 if (tid <= 0L || !seen.add(tid)) continue
+                val savedDay = obj.optString("lastMessageDay", "")
                 list.add(
                     SavedExpThread(
                         tid = tid,
                         forum = obj.optString("forum", ""),
                         title = obj.optString("title", ""),
-                        lastMessage = obj.optString("lastMessage", "")
+                        lastMessage = if (savedDay.isEmpty() || savedDay == today()) obj.optString("lastMessage", "") else "",
+                        lastMessageDay = savedDay
                     )
                 )
             }
@@ -381,6 +374,7 @@ internal class ExperienceTask(context: Context) {
                     .put("forum", item.forum)
                     .put("title", item.title)
                     .put("lastMessage", item.lastMessage)
+                    .put("lastMessageDay", item.lastMessageDay.ifBlank { today() })
             )
         }
         configPrefs.edit().putString(KEY_THREADS, arr.toString()).apply()
