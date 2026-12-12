@@ -312,6 +312,7 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                             val tempMp4 = File(tempDir, "source.mp4")
                             val tempGif = File(tempDir, "result.gif")
                             var mp4Added = false
+                            var stage = "查询相册"
                             try {
                                 val existing = AndroidGifMediaStore.find(appContext, gifName)
                                 val mp4 = if (keepMp4) AndroidGifMediaStore.find(appContext, mp4Name, true) else null
@@ -323,10 +324,12 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                                 if (!tempDir.mkdirs()) throw java.io.IOException("无法建立缓存目录。")
                                 _state.update { it.copy(statusText = "$stepLabel 正在下载动图 $baseName…") }
                                 appendLog("  正在下载 $baseName…")
+                                stage = "下载 MP4"
                                 XClient.downloadMp4(mp4Url, tempMp4)
                                 var mp4Error = false
                                 if (keepMp4 && mp4 == null) {
                                     try {
+                                        stage = "保存 MP4"
                                         AndroidGifMediaStore.save(appContext, tempMp4, mp4Name, true)
                                         mp4Added = true
                                         appendLog("  已保存 $mp4Name")
@@ -339,9 +342,12 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                                 val gif = existing ?: run {
                                     appendLog("  正在转为循环 GIF…")
-                                    AndroidGifConverter.convertMp4ToGif(tempMp4, tempGif, quality) { cur, total ->
+                                    stage = "转换 GIF"
+                                    AndroidGifConverter.convertMp4ToGif(tempMp4, tempGif, quality,
+                                        onNotice = { appendLog("  $it") }) { cur, total ->
                                         _state.update { it.copy(statusText = "$stepLabel 转码 GIF $baseName（$cur / $total 帧）") }
                                     }
+                                    stage = "写入相册"
                                     AndroidGifMediaStore.save(appContext, tempGif, gifName)
                                 }
                                 if (mp4Error) partialCount++ else savedCount++
@@ -358,7 +364,7 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                                 throw cancel
                             } catch (e: Exception) {
                                 if (mp4Added) partialCount++ else failedCount++
-                                appendLog("  保存失败：${e.message ?: "转码或写入失败"}", isError = true)
+                                appendLog("  $stage 失败：${e.message ?: "转码或写入失败"}", isError = true)
                             } finally {
                                 runCatching { tempMp4.delete() }
                                 runCatching { tempGif.delete() }

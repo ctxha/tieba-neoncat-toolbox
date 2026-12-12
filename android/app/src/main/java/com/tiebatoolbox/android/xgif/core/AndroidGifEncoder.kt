@@ -2,26 +2,19 @@ package com.tiebatoolbox.android.xgif.core
 
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.Bitmap
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
-import java.io.BufferedOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 internal data class SavedMedia(val uri: Uri, val size: Long)
 
@@ -116,102 +109,6 @@ internal class GifTiming(val durationMs: Long, fps: Int) {
     // GIF delays are centiseconds. Round cumulative timestamps to avoid accumulated drift.
     private fun ticks(i: Int) = ((durationMs * i + count * 5L) / (count * 10L)).toInt()
     fun delay(i: Int) = ticks(i + 1) - ticks(i)
-}
-
-/**
- * Pure Android-native MP4 -> infinite-looping GIF89a converter (MediaMetadataRetriever + NeuQuant + LZW).
- * Zero external FFmpeg binary required.
- */
-object AndroidGifConverter {
-
-    suspend fun convertMp4ToGif(
-        mp4File: File,
-        gifFile: File,
-        quality: XGifQuality,
-        onFrameProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
-    ) = withContext(Dispatchers.Default) {
-        val retriever = MediaMetadataRetriever()
-        try {
-            retriever.setDataSource(mp4File.absolutePath)
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()?.coerceAtLeast(100L)
-                ?: throw IOException("无法读取 MP4 时长。")
-            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-            if (rawW <= 0 || rawH <= 0) throw IOException("无法读取 MP4 分辨率。")
-
-            val orientedW = if (rotation == 90 || rotation == 270) rawH else rawW
-            val orientedH = if (rotation == 90 || rotation == 270) rawW else rawH
-            val scale = minOf(1.0, quality.maxWidth.toDouble() / orientedW, 1920.0 / orientedH)
-            val targetW = (orientedW * scale).roundToInt().coerceAtLeast(1)
-            val targetH = (orientedH * scale).roundToInt().coerceAtLeast(1)
-            val timing = GifTiming(durationMs, quality.targetFps)
-            val frameCount = timing.count
-
-            BufferedOutputStream(FileOutputStream(gifFile), 65536).use { out ->
-                val encoder = PureGif89aEncoder(out, targetW, targetH)
-                encoder.start()
-                var pixels = IntArray(targetW * targetH)
-                var previous = IntArray(pixels.size)
-                var delay = 0
-                var decoded = false
-                for (i in 0 until frameCount) {
-                    coroutineContext.ensureActive()
-                    val bmp = extractScaledFrame(retriever, timing.sampleUs(i), targetW, targetH)
-                    if (bmp != null) {
-                        try { bmp.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH) }
-                        finally { bmp.recycle() }
-                        if (!decoded || !previous.contentEquals(pixels)) {
-                            if (decoded) {
-                                encoder.addFrame(previous, delay)
-                                delay = 0
-                            }
-                            val swap = previous
-                            previous = pixels
-                            pixels = swap
-                            decoded = true
-                        }
-                    }
-                    delay += timing.delay(i)
-                    while (decoded && delay >= 65535) {
-                        encoder.addFrame(previous, 65535)
-                        delay -= 65535
-                    }
-                    onFrameProgress(i + 1, frameCount)
-                }
-                if (!decoded) throw IOException("未能从 MP4 解码出有效视频帧。")
-                coroutineContext.ensureActive()
-                if (delay > 0) encoder.addFrame(previous, delay)
-                encoder.finish()
-            }
-            if (!gifFile.exists() || gifFile.length() < 32L) {
-                throw IOException("生成的 GIF 文件无效。")
-            }
-        } finally {
-            runCatching { retriever.release() }
-        }
-    }
-
-    private fun extractScaledFrame(
-        retriever: MediaMetadataRetriever,
-        timeUs: Long,
-        targetW: Int,
-        targetH: Int
-    ): Bitmap? {
-        val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, targetW, targetH)
-                ?: retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetW, targetH)
-        } else {
-            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        } ?: return null
-
-        if (raw.width == targetW && raw.height == targetH) return raw
-        val scaled = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
-        if (scaled !== raw) raw.recycle()
-        return scaled
-    }
 }
 
 /**
