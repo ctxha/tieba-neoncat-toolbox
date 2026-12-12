@@ -88,7 +88,7 @@ class BiliViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.isBusy) return
         val next = _state.value.accounts.filterNot { it.id == accountId }
         val nextActive = if (_state.value.activeAccountId == accountId) next.firstOrNull()?.id else _state.value.activeAccountId
-        store.saveAccounts(next)
+        store.remove(accountId)
         store.saveActiveAccountId(nextActive)
         _state.update {
             it.copy(
@@ -145,7 +145,7 @@ class BiliViewModel(app: Application) : AndroidViewModel(app) {
                     lastRunSummary = existing?.lastRunSummary.orEmpty()
                 )
                 val next = _state.value.accounts.filterNot { it.id == id } + acc
-                store.saveAccounts(next)
+                store.upsert(acc)
                 store.saveActiveAccountId(id)
                 _state.update {
                     it.copy(
@@ -242,7 +242,7 @@ class BiliViewModel(app: Application) : AndroidViewModel(app) {
                     lastRunSummary = res.summary
                 )
                 val nextAccounts = _state.value.accounts.map { if (it.id == acc.id) updatedAcc else it }
-                store.saveAccounts(nextAccounts)
+                store.updateResult(updatedAcc)
                 store.appendLog(
                     BiliRunRecord(
                         timestamp = now,
@@ -265,7 +265,7 @@ class BiliViewModel(app: Application) : AndroidViewModel(app) {
                         accountStatus = res.status,
                         historyLogs = store.loadLogs(),
                         statusText = if (cancelRequested) "已手动停止 · ${res.summary}" else "完成！${res.summary}",
-                        statusTone = if (cancelRequested) BiliStatusTone.WARN else BiliStatusTone.SUCCESS
+                        statusTone = if (cancelRequested || res.needsReview) BiliStatusTone.WARN else BiliStatusTone.SUCCESS
                     )
                 }
             } catch (_: CancellationException) {
@@ -321,6 +321,7 @@ class BiliViewModel(app: Application) : AndroidViewModel(app) {
                         lastRunTime = now,
                         lastRunSummary = res.summary
                     )
+                    store.updateResult(updated[i])
                     if (acc.id == _state.value.activeAccount?.id) activeStatus = res.status
                     store.appendLog(
                         BiliRunRecord(
@@ -337,22 +338,24 @@ class BiliViewModel(app: Application) : AndroidViewModel(app) {
                             source = "全账号一键"
                         )
                     )
-                    ok++
+                    if (!res.needsReview) ok++
                     totalCoins += res.coinsTossed
+                } catch (_: CancellationException) {
+                    cancelRequested = true
+                    break
                 } catch (e: Exception) {
                     val err = BiliStepLog("error", "[${acc.uname}] 执行失败：${e.message}")
                     _state.update { s -> s.copy(liveLogs = s.liveLogs + err) }
                 }
             }
-            store.saveAccounts(updated)
             _state.update {
                 it.copy(
                     isBusy = false,
                     accounts = updated,
                     accountStatus = activeStatus,
                     historyLogs = store.loadLogs(),
-                    statusText = "全部账号完成：成功 $ok/${updated.size}，共投币 $totalCoins 枚",
-                    statusTone = BiliStatusTone.SUCCESS
+                    statusText = (if (cancelRequested) "已停止" else "执行结束") + " · 成功 $ok/${updated.size}，共投币 $totalCoins 枚",
+                    statusTone = if (cancelRequested || ok < updated.size) BiliStatusTone.WARN else BiliStatusTone.SUCCESS
                 )
             }
         }

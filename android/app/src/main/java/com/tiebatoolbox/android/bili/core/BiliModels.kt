@@ -15,6 +15,7 @@ data class BiliAccount(
     val lastRunTime: String = "",
     val lastRunSummary: String = ""
 ) {
+    override fun toString() = "BiliAccount(id=$id)"
     val maskedSessdata: String
         get() {
             val s = BiliCookieParser.extractValue(cookie, "SESSDATA")
@@ -44,7 +45,8 @@ data class BiliRewardStatus(
     val login: Boolean = false,
     val watch: Boolean = false,
     val share: Boolean = false,
-    val coinExp: Int = 0
+    val coinExp: Int = 0,
+    val coinHistoryKnown: Boolean = false
 ) {
     val coinsTossedToday: Int get() = (coinExp.coerceIn(0, 50)) / 10
 }
@@ -92,7 +94,8 @@ data class BiliRunResult(
     val status: BiliAccountStatus,
     val coinsTossed: Int,
     val summary: String,
-    val logs: List<BiliStepLog>
+    val logs: List<BiliStepLog>,
+    val needsReview: Boolean = false
 )
 
 data class BiliRunRecord(

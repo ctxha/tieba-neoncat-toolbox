@@ -1,6 +1,7 @@
 package com.tiebatoolbox.android.sign.core
 
 import android.content.Context
+import com.tiebatoolbox.android.AccountRows
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -18,7 +19,7 @@ private object LocalVault {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val ENC_PREFIX = "enc_v1:"
 
-    private fun getOrCreateKey(): SecretKey? {
+    @Synchronized private fun getOrCreateKey(): SecretKey? {
         return try {
             val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
             val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
@@ -42,7 +43,7 @@ private object LocalVault {
 
     fun encrypt(plain: String): String {
         if (plain.isEmpty()) return ""
-        val key = getOrCreateKey() ?: return plain
+        val key = getOrCreateKey() ?: error("本机密钥不可用，未保存凭证。")
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -54,7 +55,7 @@ private object LocalVault {
             System.arraycopy(cipherBytes, 0, combined, 1 + iv.size, cipherBytes.size)
             ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
         } catch (_: Exception) {
-            plain
+            error("本机加密失败，未保存凭证。")
         }
     }
 
@@ -76,31 +77,27 @@ private object LocalVault {
         }
     }
 
-    fun isEncrypted(stored: String): Boolean = stored.startsWith(ENC_PREFIX)
 }
 
 class AccountStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun loadAccounts(): List<TiebaAccount> {
-        val raw = prefs.getString(KEY_ACCOUNTS, "[]") ?: "[]"
         return try {
-            val arr = JSONArray(raw)
+            val arr = AccountRows.read(prefs, KEY_ACCOUNTS, listOf("bduss", "stoken"), LocalVault::encrypt)
             val list = ArrayList<TiebaAccount>(arr.length())
-            var needsMigration = false
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id", "").trim()
                 val rawBduss = o.optString("bduss", "").trim()
                 val rawStoken = o.optString("stoken", "").trim()
-                if (rawBduss.isNotEmpty() && !LocalVault.isEncrypted(rawBduss)) needsMigration = true
-                if (rawStoken.isNotEmpty() && !LocalVault.isEncrypted(rawStoken)) needsMigration = true
                 val bduss = LocalVault.decrypt(rawBduss).trim()
                 val stoken = LocalVault.decrypt(rawStoken).trim()
                 if (id.isEmpty() || bduss.isEmpty()) continue
                 list.add(
                     TiebaAccount(
                         id = id,
+                        uid = o.optLong("uid", 0L),
                         displayName = o.optString("displayName", "贴吧账号"),
                         bduss = bduss,
                         stoken = stoken,
@@ -109,31 +106,28 @@ class AccountStore(context: Context) {
                     )
                 )
             }
-            if (needsMigration && list.isNotEmpty()) {
-                saveAccounts(list)
-            }
             list
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    fun saveAccounts(accounts: List<TiebaAccount>) {
-        val arr = JSONArray()
-        for (a in accounts) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", a.id)
-                    put("displayName", a.displayName)
-                    put("bduss", LocalVault.encrypt(a.bduss))
-                    put("stoken", LocalVault.encrypt(a.stoken))
-                    put("lastSignTime", a.lastSignTime)
-                    put("lastSignSummary", a.lastSignSummary)
-                }
-            )
-        }
-        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
+    private fun metadata(a: TiebaAccount) = JSONObject()
+        .put("displayName", a.displayName)
+        .put("lastSignTime", a.lastSignTime)
+        .put("lastSignSummary", a.lastSignSummary)
+
+    fun upsert(a: TiebaAccount) {
+        val row = metadata(a).put("id", a.id)
+            .put("uid", a.uid)
+            .put("bduss", LocalVault.encrypt(a.bduss))
+            .put("stoken", LocalVault.encrypt(a.stoken))
+        AccountRows.write(prefs, KEY_ACCOUNTS, a.id, row)
     }
+
+    fun remove(id: String) = AccountRows.write(prefs, KEY_ACCOUNTS, id, null)
+
+    fun updateResult(a: TiebaAccount) = AccountRows.write(prefs, KEY_ACCOUNTS, a.id, metadata(a), metadataOnly = true)
 
     fun loadActiveAccountId(): String? = prefs.getString(KEY_ACTIVE_ID, null)
 
@@ -168,7 +162,7 @@ class AccountStore(context: Context) {
         }
     }
 
-    fun appendLog(record: SignRunRecord): List<SignRunRecord> {
+    fun appendLog(record: SignRunRecord): List<SignRunRecord> = synchronized(AccountRows) {
         val updated = (listOf(record) + loadLogs()).take(30)
         val arr = JSONArray()
         for (r in updated) {
@@ -187,7 +181,7 @@ class AccountStore(context: Context) {
             )
         }
         prefs.edit().putString(KEY_LOGS, arr.toString()).apply()
-        return updated
+        updated
     }
 
     fun isScheduleEnabled(): Boolean = prefs.getBoolean(KEY_SCHED_ENABLED, false)

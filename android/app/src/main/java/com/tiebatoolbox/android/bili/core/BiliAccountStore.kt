@@ -1,6 +1,7 @@
 package com.tiebatoolbox.android.bili.core
 
 import android.content.Context
+import com.tiebatoolbox.android.AccountRows
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -18,7 +19,7 @@ private object BiliLocalVault {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val ENC_PREFIX = "enc_v1:"
 
-    private fun getOrCreateKey(): SecretKey? {
+    @Synchronized private fun getOrCreateKey(): SecretKey? {
         return try {
             val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
             val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
@@ -42,7 +43,7 @@ private object BiliLocalVault {
 
     fun encrypt(plain: String): String {
         if (plain.isEmpty()) return ""
-        val key = getOrCreateKey() ?: return plain
+        val key = getOrCreateKey() ?: error("本机密钥不可用，未保存凭证。")
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -54,7 +55,7 @@ private object BiliLocalVault {
             System.arraycopy(cipherBytes, 0, combined, 1 + iv.size, cipherBytes.size)
             ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
         } catch (_: Exception) {
-            plain
+            error("本机加密失败，未保存凭证。")
         }
     }
 
@@ -81,9 +82,8 @@ class BiliAccountStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun loadAccounts(): List<BiliAccount> {
-        val raw = prefs.getString(KEY_ACCOUNTS, "[]") ?: "[]"
         return try {
-            val arr = JSONArray(raw)
+            val arr = AccountRows.read(prefs, KEY_ACCOUNTS, listOf("cookie", "csrf"), BiliLocalVault::encrypt)
             val list = ArrayList<BiliAccount>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
@@ -109,23 +109,22 @@ class BiliAccountStore(context: Context) {
         }
     }
 
-    fun saveAccounts(accounts: List<BiliAccount>) {
-        val arr = JSONArray()
-        for (a in accounts) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", a.id)
-                    put("mid", a.mid)
-                    put("uname", a.uname)
-                    put("cookie", BiliLocalVault.encrypt(a.cookie))
-                    put("csrf", BiliLocalVault.encrypt(a.csrf))
-                    put("lastRunTime", a.lastRunTime)
-                    put("lastRunSummary", a.lastRunSummary)
-                }
-            )
-        }
-        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
+    private fun metadata(a: BiliAccount) = JSONObject()
+        .put("uname", a.uname)
+        .put("lastRunTime", a.lastRunTime)
+        .put("lastRunSummary", a.lastRunSummary)
+
+    fun upsert(a: BiliAccount) {
+        val row = metadata(a).put("id", a.id)
+            .put("mid", a.mid)
+            .put("cookie", BiliLocalVault.encrypt(a.cookie))
+            .put("csrf", BiliLocalVault.encrypt(a.csrf))
+        AccountRows.write(prefs, KEY_ACCOUNTS, a.id, row)
     }
+
+    fun remove(id: String) = AccountRows.write(prefs, KEY_ACCOUNTS, id, null)
+
+    fun updateResult(a: BiliAccount) = AccountRows.write(prefs, KEY_ACCOUNTS, a.id, metadata(a), metadataOnly = true)
 
     fun loadActiveAccountId(): String? = prefs.getString(KEY_ACTIVE_ID, null)
 
@@ -200,7 +199,7 @@ class BiliAccountStore(context: Context) {
         }
     }
 
-    fun appendLog(record: BiliRunRecord) {
+    fun appendLog(record: BiliRunRecord) = synchronized(AccountRows) {
         val next = listOf(record) + loadLogs().take(39)
         val arr = JSONArray()
         for (r in next) {

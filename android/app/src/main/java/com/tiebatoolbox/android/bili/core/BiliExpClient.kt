@@ -1,6 +1,9 @@
 package com.tiebatoolbox.android.bili.core
 
+import com.tiebatoolbox.android.TaskGate
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -45,7 +48,7 @@ object BiliExpClient {
             requestMethod = method
             connectTimeout = 15_000
             readTimeout = 20_000
-            instanceFollowRedirects = true
+            instanceFollowRedirects = false
             setRequestProperty("User-Agent", UA)
             setRequestProperty("Referer", referer)
             if (method.equals("POST", ignoreCase = true)) {
@@ -63,6 +66,7 @@ object BiliExpClient {
                 val body = form.entries.joinToString("&") { (k, v) ->
                     "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
                 }.toByteArray(Charsets.UTF_8)
+                conn.setFixedLengthStreamingMode(body.size)
                 conn.outputStream.use { it.write(body) }
             }
             val code = conn.responseCode
@@ -79,6 +83,7 @@ object BiliExpClient {
                     while (true) {
                         val n = s.read(buf)
                         if (n <= 0) break
+                        if (out.size() + n > 8 * 1024 * 1024) throw IOException("B 站响应过大。")
                         out.write(buf, 0, n)
                     }
                     out.toString("UTF-8")
@@ -230,7 +235,8 @@ object BiliExpClient {
             share = (rewardData?.optBoolean("share", false) == true) ||
                 (legacyRewardData?.optBoolean("share_av", false) == true) ||
                 logSummary.share,
-            coinExp = coinExp
+            coinExp = coinExp,
+            coinHistoryKnown = knownCoinExp(todayCoinRes) != null
         )
 
         val levelObj = navData.optJSONObject("level_info")
@@ -443,12 +449,29 @@ object BiliExpClient {
         return customList + reorderedPopular
     }
 
+    internal fun knownCoinExp(response: JSONObject?): Int? {
+        if (response == null || response.optInt("code", -1) != 0) return null
+        return response.opt("data")?.toString()?.toIntOrNull()?.takeIf { it in 0..50 && it % 10 == 0 }
+    }
+
     suspend fun runDailyTasks(
         account: BiliAccount,
         config: BiliExpConfig,
         onLogStep: (BiliStepLog) -> Unit = {},
         isCancelled: () -> Boolean = { false }
+    ): BiliRunResult = TaskGate.once("bili:${account.id}") {
+        runOnce(account, config, onLogStep, isCancelled)
+    }
+
+    private suspend fun runOnce(
+        account: BiliAccount, config: BiliExpConfig, onLogStep: (BiliStepLog) -> Unit,
+        stopped: () -> Boolean
     ): BiliRunResult = withContext(Dispatchers.IO) {
+        val taskContext = coroutineContext
+        fun isCancelled(): Boolean {
+            taskContext.ensureActive()
+            return stopped()
+        }
         val cfg = config.clamped()
         val logs = ArrayList<BiliStepLog>()
         fun log(level: String, msg: String) {
@@ -496,10 +519,11 @@ object BiliExpClient {
             }
         }
 
-        val alreadyCoined = reward.coinsTossedToday
+        val alreadyCoined = maxOf(initial.reward.coinsTossedToday, reward.coinsTossedToday)
         val needWatch = cfg.enableWatch && !reward.watch
         val needShare = cfg.enableShare && !reward.share
-        val needCoins = (cfg.targetCoins - alreadyCoined).coerceAtLeast(0)
+        val canConfirm = initial.reward.coinHistoryKnown || reward.coinHistoryKnown
+        val needCoins = if (canConfirm) (cfg.targetCoins - alreadyCoined).coerceAtLeast(0) else 0
 
         var candidates = emptyList<BiliVideoCandidate>()
         if (!isCancelled() && (needWatch || needShare || needCoins > 0)) {
@@ -695,6 +719,7 @@ object BiliExpClient {
         if (!isCancelled()) {
             when {
                 cfg.targetCoins <= 0 -> log("info", "投币目标设为 0 枚，已跳过投币任务。")
+                !canConfirm -> log("error", "未能确认今日投币记录，已暂停本次投币。")
                 needCoins <= 0 -> log("success", "今日已投 $alreadyCoined 枚（目标 ${cfg.targetCoins} 枚），无需继续投币。")
                 candidates.isNotEmpty() -> {
                     val available = (initial.money.toInt() - cfg.reserveCoins).coerceAtLeast(0)
@@ -712,16 +737,18 @@ object BiliExpClient {
                         for (v in coinPool) {
                             if (remaining <= 0 || stopAll || isCancelled()) break
                             val videoRef = "https://www.bilibili.com/video/${v.bvid}/"
-                            var existing = 0
-                            runCatching {
+                            val existing = runCatching {
                                 val check = requestJson(
-                                    "$API_BASE/x/web-interface/archive/coins?aid=${v.aid}",
-                                    effectiveCookie,
-                                    referer = videoRef
+                                    "$API_BASE/x/web-interface/archive/coins?aid=${v.aid}", effectiveCookie, referer = videoRef
                                 )
-                                if (check.optInt("code", -1) == 0) {
-                                    existing = check.optJSONObject("data")?.optInt("multiply", 0) ?: 0
-                                }
+                                if (check.optInt("code", -1) == 0)
+                                    check.optJSONObject("data")?.optInt("multiply", -1)?.takeIf { it >= 0 }
+                                else null
+                            }.getOrNull()
+                            taskContext.ensureActive()
+                            if (existing == null) {
+                                log("error", "无法确认该视频已有投币数，暂停投币。")
+                                break
                             }
                             val maxPerVideo = if (v.copyright == 2) 1 else 2
                             val canGive = minOf(maxPerVideo - existing, remaining)
@@ -748,6 +775,11 @@ object BiliExpClient {
                                         )
                                         val code = res.optInt("code", -1)
                                         when {
+                                            res.opt("code")?.toString()?.toIntOrNull() == null -> {
+                                                log("error", "投币结果缺少状态，已暂停投币。")
+                                                stopAll = true
+                                                break
+                                            }
                                             code == 0 -> {
                                                 didWrite = true
                                                 coinsTossed++
@@ -792,10 +824,11 @@ object BiliExpClient {
                                                 break
                                             }
                                         }
+                                    } catch (cancel: CancellationException) {
+                                        throw cancel
                                     } catch (e: Exception) {
-                                        log("error", "投币请求异常 (${v.bvid}): ${e.message}")
-                                        skipThisVideo = true
-                                        delay(1000L)
+                                        log("error", "${v.bvid} 投币结果不明，已停止投币，请核对记录。")
+                                        stopAll = true
                                         break
                                     }
                                 }
@@ -809,18 +842,27 @@ object BiliExpClient {
         if (didWrite && !isCancelled()) {
             delay(1000L)
         }
-        val finalStatus = runCatching { fetchStatus(effectiveCookie) }.getOrDefault(initial)
+        taskContext.ensureActive()
+        val refreshed = runCatching { fetchStatus(effectiveCookie) }.getOrNull()?.takeIf { it.isLogin && it.mid == initial.mid }
+        taskContext.ensureActive()
+        if (refreshed == null) log("error", "无法核实最终状态，显示执行前的余额和经验。")
+        val finalStatus = refreshed ?: initial
         if (!loginConfirmed && finalStatus.reward.login) {
             log("success", "每日登录任务 (+5 经验) 已确认到账。")
         }
-        val summary = "今日 ${finalStatus.stats.todayExp}/65 EXP · 本次投币 $coinsTossed 枚 · 余币 ${"%.1f".format(finalStatus.money)}"
+        val needsReview = logs.any { it.level == "error" } || !finalStatus.reward.login ||
+            (cfg.enableWatch && !finalStatus.reward.watch) || (cfg.enableShare && !finalStatus.reward.share) ||
+            (cfg.targetCoins > 0 && (!finalStatus.reward.coinHistoryKnown || finalStatus.reward.coinsTossedToday < cfg.targetCoins))
+        val prefix = if (refreshed == null) "状态未核实，执行前 " else if (needsReview) "待核对 · 今日 " else "今日 "
+        val summary = "${prefix}${finalStatus.stats.todayExp}/65 EXP · 本次投币 $coinsTossed 枚 · 余币 ${"%.1f".format(finalStatus.money)}"
         log("info", "执行完成：$summary")
 
         BiliRunResult(
             status = finalStatus,
             coinsTossed = coinsTossed,
             summary = summary,
-            logs = logs
+            logs = logs,
+            needsReview = needsReview
         )
     }
 }

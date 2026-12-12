@@ -2,6 +2,7 @@ package com.tiebatoolbox.android.sign.ui
 
 import android.annotation.SuppressLint
 import android.webkit.CookieManager
+import com.tiebatoolbox.android.clearLoginCookies
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -57,6 +58,8 @@ fun WebLoginDialog(
     var hint by remember { mutableStateOf("请在百度官方登录页完成登录，登录成功后将自动提取 BDUSS 凭证") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
+    fun clearSession() = clearLoginCookies("baidu.com", listOf("tieba.baidu.com", "wappass.baidu.com", "passport.baidu.com", "www.baidu.com"), listOf("BDUSS", "BDUSS_BFESS", "STOKEN", "STOKEN_BFESS", "PTOKEN", "PTOKEN_BFESS", "PSTM", "UBI"))
+
     fun tryExtractCookies(manualClick: Boolean = false) {
         if (captured) return
         val cm = CookieManager.getInstance()
@@ -75,8 +78,6 @@ fun WebLoginDialog(
         if (parsed != null) {
             captured = true
             // Clear WebView cookies so adding a second account later starts fresh
-            cm.removeAllCookies(null)
-            cm.flush()
             onCredentialsCaptured(parsed.first, parsed.second)
         } else if (manualClick) {
             hint = "尚未检测到 BDUSS，请先完成百度账号登录后再点击「立即读取凭证」"
@@ -86,10 +87,11 @@ fun WebLoginDialog(
     DisposableEffect(Unit) {
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        cm.removeAllCookies(null)
-        cm.flush()
         onDispose {
+            captured = true
+            webViewRef?.stopLoading()
             webViewRef?.destroy()
+            clearSession()
             webViewRef = null
         }
     }
@@ -168,6 +170,8 @@ fun WebLoginDialog(
                         WebView(ctx).apply {
                             webViewRef = this
                             settings.javaScriptEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
                             settings.domStorageEnabled = true
                             settings.useWideViewPort = true
                             settings.loadWithOverviewMode = true
@@ -192,6 +196,7 @@ fun WebLoginDialog(
                                     tryExtractCookies(manualClick = false)
                                 }
                             }
+                            clearSession()
                             loadUrl(BAIDU_LOGIN_URL)
                         }
                     }

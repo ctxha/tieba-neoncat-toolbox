@@ -2,6 +2,7 @@ package com.tiebatoolbox.android
 
 import android.app.Activity
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -15,6 +16,7 @@ import androidx.compose.material.icons.automirrored.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.GifBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -32,6 +34,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,10 +57,14 @@ import com.tiebatoolbox.android.theme.FrostedBackdrop
 import com.tiebatoolbox.android.theme.FrostedBar
 import com.tiebatoolbox.android.theme.FrostedThemeState
 import com.tiebatoolbox.android.theme.ThemeSettingsSheet
+import com.tiebatoolbox.android.xgif.ui.XGifApp
+import com.tiebatoolbox.android.xgif.ui.XGifViewModel
+import com.tiebatoolbox.android.xgif.ui.XWebLoginOverlay
 
-enum class ToolboxTab { DESK, SIGN, EXPERIENCE, BILI }
+enum class ToolboxTab { DESK, SIGN, EXPERIENCE, BILI, XGIF }
 
 private val BiliNavPink = Color(0xFFFB7299)
+private val XGifNavBlue = Color(0xFF1D9BF0)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,13 +94,17 @@ fun TiebaToolboxApp(
     deskVm: DeskViewModel = viewModel(),
     signVm: SignViewModel = viewModel(),
     expVm: ExperienceViewModel = viewModel(),
-    biliVm: BiliViewModel = viewModel()
+    biliVm: BiliViewModel = viewModel(),
+    xgifVm: XGifViewModel = viewModel()
 ) {
     var activeTab by rememberSaveable { mutableStateOf(ToolboxTab.DESK) }
     var showThemeSheet by remember { mutableStateOf(false) }
+    var showXWebLogin by remember { mutableStateOf(false) }
+    var showXManualCookie by remember { mutableStateOf(false) }
     val signState by signVm.state.collectAsState()
+    val context = LocalContext.current
 
-    BackHandler(enabled = activeTab != ToolboxTab.DESK && !showThemeSheet) {
+    BackHandler(enabled = activeTab != ToolboxTab.DESK && !showThemeSheet && !showXWebLogin) {
         activeTab = ToolboxTab.DESK
     }
 
@@ -120,7 +131,7 @@ fun TiebaToolboxApp(
                                 label = {
                                     Text(
                                         text = "回复查询",
-                                        fontSize = 11.sp,
+                                        fontSize = 10.sp,
                                         maxLines = 1,
                                         softWrap = false,
                                         overflow = TextOverflow.Ellipsis,
@@ -148,7 +159,7 @@ fun TiebaToolboxApp(
                                     val suffix = if (signState.pendingCount > 0) "(${signState.pendingCount})" else ""
                                     Text(
                                         text = "贴吧签到$suffix",
-                                        fontSize = 11.sp,
+                                        fontSize = 10.sp,
                                         maxLines = 1,
                                         softWrap = false,
                                         overflow = TextOverflow.Ellipsis,
@@ -175,7 +186,7 @@ fun TiebaToolboxApp(
                                 label = {
                                     Text(
                                         text = "贴吧经验",
-                                        fontSize = 11.sp,
+                                        fontSize = 10.sp,
                                         maxLines = 1,
                                         softWrap = false,
                                         overflow = TextOverflow.Ellipsis,
@@ -202,7 +213,7 @@ fun TiebaToolboxApp(
                                 label = {
                                     Text(
                                         text = "B站经验",
-                                        fontSize = 11.sp,
+                                        fontSize = 10.sp,
                                         maxLines = 1,
                                         softWrap = false,
                                         overflow = TextOverflow.Ellipsis,
@@ -213,6 +224,33 @@ fun TiebaToolboxApp(
                                     selectedIconColor = BiliNavPink,
                                     selectedTextColor = BiliNavPink,
                                     indicatorColor = BiliNavPink.copy(alpha = 0.18f),
+                                    unselectedIconColor = NeonColors.Muted,
+                                    unselectedTextColor = NeonColors.Muted
+                                )
+                            )
+                            NavigationBarItem(
+                                selected = activeTab == ToolboxTab.XGIF,
+                                onClick = { activeTab = ToolboxTab.XGIF },
+                                icon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GifBox,
+                                        contentDescription = "X动图"
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "X 动图",
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontWeight = if (activeTab == ToolboxTab.XGIF) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = XGifNavBlue,
+                                    selectedTextColor = XGifNavBlue,
+                                    indicatorColor = XGifNavBlue.copy(alpha = 0.18f),
                                     unselectedIconColor = NeonColors.Muted,
                                     unselectedTextColor = NeonColors.Muted
                                 )
@@ -250,9 +288,34 @@ fun TiebaToolboxApp(
                         onOpenThemeSettings = { showThemeSheet = true },
                         modifier = Modifier.fillMaxSize()
                     )
+                    ToolboxTab.XGIF -> XGifApp(
+                        vm = xgifVm,
+                        showManualCookieDialog = showXManualCookie,
+                        onOpenWebLogin = { showXWebLogin = true },
+                        onOpenManualCookie = { showXManualCookie = true },
+                        onDismissManualCookie = { showXManualCookie = false },
+                        onOpenThemeSettings = { showThemeSheet = true },
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
+    }
+
+    if (showXWebLogin) {
+        XWebLoginOverlay(
+            onCredentialsCaptured = { authToken, ct0, proof ->
+                showXWebLogin = false
+                xgifVm.verifyAndSaveAccount(authToken, ct0, proof) { _, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onSwitchToManual = {
+                showXWebLogin = false
+                showXManualCookie = true
+            },
+            onDismiss = { showXWebLogin = false }
+        )
     }
 
     if (showThemeSheet) {

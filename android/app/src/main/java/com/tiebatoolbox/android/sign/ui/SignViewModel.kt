@@ -1,5 +1,6 @@
 package com.tiebatoolbox.android.sign.ui
 
+import com.tiebatoolbox.android.TaskGate
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -136,7 +137,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         if (_state.value.isBusy) return
         val next = _state.value.accounts.filterNot { it.id == accountId }
         val nextActive = if (_state.value.activeAccountId == accountId) next.firstOrNull()?.id else _state.value.activeAccountId
-        store.saveAccounts(next)
+        store.remove(accountId)
         store.saveActiveAccountId(nextActive)
         _state.update {
             it.copy(
@@ -202,19 +203,21 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 val forums = TiebaSignClient.fetchFollowedForums(bduss, stoken, verified.uid)
                 val existingList = _state.value.accounts.toMutableList()
                 val sameIdx = existingList.indexOfFirst {
-                    it.bduss == bduss || (it.displayName == verified.displayName && verified.displayName.isNotBlank())
+                    it.matchesLogin(bduss, verified.uid)
                 }
                 val savedAccount = if (sameIdx >= 0) {
                     val updated = existingList[sameIdx].copy(
+                        uid = verified.uid.takeIf { it > 0 } ?: existingList[sameIdx].uid,
                         displayName = verified.displayName,
                         bduss = bduss,
-                        stoken = stoken.ifBlank { existingList[sameIdx].stoken }
+                        stoken = stoken.ifBlank { if (existingList[sameIdx].bduss == bduss) existingList[sameIdx].stoken else "" }
                     )
                     existingList[sameIdx] = updated
                     updated
                 } else {
                     val created = TiebaAccount(
                         id = UUID.randomUUID().toString(),
+                        uid = verified.uid,
                         displayName = verified.displayName,
                         bduss = bduss,
                         stoken = stoken
@@ -222,7 +225,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                     existingList.add(created)
                     created
                 }
-                store.saveAccounts(existingList)
+                store.upsert(savedAccount)
                 store.saveActiveAccountId(savedAccount.id)
 
                 val msg = "已登录「${savedAccount.displayName}」，共找到 ${forums.size} 个关注贴吧"
@@ -312,6 +315,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         activeJob = viewModelScope.launch {
+            var incomplete = 0
             var grandSigned = 0
             var grandAlready = 0
             var grandFailed = 0
@@ -328,7 +332,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     val rec = runSignForAccount(acc, onlyFailed = false, showInUi = true, keepBusy = idx < all.lastIndex)
-                    if (rec != null) {
+                    if (rec == null) incomplete++ else {
                         grandSigned += rec.signedNow
                         grandAlready += rec.alreadySigned
                         grandFailed += rec.failed
@@ -338,8 +342,8 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 _state.update {
                     it.copy(
                         isBusy = false,
-                        statusText = "全部 ${all.size} 个账号签到完成：新签 $grandSigned、原已签 $grandAlready、失败 $grandFailed（+$grandExp 经验）",
-                        statusTone = if (grandFailed == 0) StatusTone.SUCCESS else StatusTone.WARN
+                        statusText = "签到结束，未完成 $incomplete 个账号：新签 $grandSigned、原已签 $grandAlready、失败 $grandFailed（+$grandExp 经验）",
+                        statusTone = if (grandFailed == 0 && incomplete == 0) StatusTone.SUCCESS else StatusTone.WARN
                     )
                 }
             } catch (_: CancellationException) {
@@ -368,8 +372,10 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
-                val verified = TiebaSignClient.verifyAccount(acc.bduss, acc.stoken)
-                val updated = TiebaSignClient.signForum(target, acc.bduss, acc.stoken, verified.tbs)
+                val updated = TaskGate.once(acc.taskKey) {
+                    val verified = TiebaSignClient.verifyAccount(acc.bduss, acc.stoken)
+                    TiebaSignClient.signForum(target, acc.bduss, acc.stoken, verified.tbs)
+                }
                 currentList[idx] = updated
                 _state.update {
                     it.copy(
@@ -410,6 +416,10 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 statusText = "正在校验「${acc.displayName}」登录状态…",
                 statusTone = StatusTone.BUSY
             )
+        }
+        if (!TaskGate.enter(acc.taskKey)) {
+            _state.update { it.copy(isBusy = keepBusy, statusText = "此账号正在签到，未重复启动。", statusTone = StatusTone.WARN) }
+            return null
         }
         val working = ArrayList<FollowedForum>()
         var signedNow = 0
@@ -563,7 +573,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             return null
-        }
+        } finally { TaskGate.leave(acc.taskKey) }
     }
 
     private fun updateAccountMeta(
@@ -581,7 +591,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                 )
             } else acc
         }
-        store.saveAccounts(updatedList)
+        updatedList.firstOrNull { it.id == accountId }?.let(store::updateResult)
         _state.update { it.copy(accounts = updatedList) }
     }
 }

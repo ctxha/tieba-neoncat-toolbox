@@ -10,8 +10,14 @@ data class TiebaAccount(
     val bduss: String,
     val stoken: String = "",
     val lastSignTime: String = "",
-    val lastSignSummary: String = ""
+    val lastSignSummary: String = "",
+    val uid: Long = 0L
 ) {
+    val taskKey get() = "sign:$id"
+    fun matchesLogin(token: String, verifiedUid: Long) =
+        if (uid > 0 && verifiedUid > 0) uid == verifiedUid else bduss == token
+
+    override fun toString() = "TiebaAccount(id=$id)"
     val maskedBduss: String
         get() = if (bduss.length > 14) "${bduss.take(6)}…${bduss.takeLast(6)}" else "******"
 }

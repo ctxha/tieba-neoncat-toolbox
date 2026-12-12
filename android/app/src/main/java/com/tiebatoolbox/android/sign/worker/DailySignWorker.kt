@@ -1,5 +1,6 @@
 package com.tiebatoolbox.android.sign.worker
 
+import com.tiebatoolbox.android.TaskGate
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -23,6 +24,9 @@ import com.tiebatoolbox.android.sign.core.TiebaSignClient
 import com.tiebatoolbox.android.sign.core.TimeFmt
 import kotlinx.coroutines.delay
 import java.util.Calendar
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import java.util.concurrent.TimeUnit
 
 class DailySignWorker(
@@ -32,6 +36,7 @@ class DailySignWorker(
 
     override suspend fun doWork(): Result {
         val store = AccountStore(applicationContext)
+        if (!store.isScheduleEnabled()) return Result.success()
         val accounts = store.loadAccounts().toMutableList()
         if (accounts.isEmpty()) return Result.success()
 
@@ -41,7 +46,10 @@ class DailySignWorker(
         var totalExpAll = 0
 
         for (i in accounts.indices) {
+            currentCoroutineContext().ensureActive()
             val acc = accounts[i]
+            if (store.loadAccounts().none { it == acc }) continue
+            if (!TaskGate.enter(acc.taskKey)) continue
             try {
                 val verified = TiebaSignClient.verifyAccount(acc.bduss, acc.stoken)
                 val forums = TiebaSignClient.fetchFollowedForums(acc.bduss, acc.stoken, verified.uid)
@@ -52,6 +60,7 @@ class DailySignWorker(
                 var bonusExp = 0
 
                 for (forum in forums) {
+                    currentCoroutineContext().ensureActive()
                     if (forum.status == ForumSignStatus.ALREADY_SIGNED) {
                         alreadySigned++
                         continue
@@ -93,6 +102,8 @@ class DailySignWorker(
                 totalAlreadyAll += alreadySigned
                 totalFailedAll += failed
                 totalExpAll += bonusExp
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (e: Exception) {
                 val now = TimeFmt.nowBeijing()
                 accounts[i] = acc.copy(
@@ -100,10 +111,11 @@ class DailySignWorker(
                     lastSignSummary = "定时签到异常：${e.message ?: "未知错误"}"
                 )
                 totalFailedAll++
-            }
+            } finally { TaskGate.leave(acc.taskKey) }
+            currentCoroutineContext().ensureActive()
+            store.updateResult(accounts[i])
         }
 
-        store.saveAccounts(accounts)
         postSummaryNotification(
             "贴吧每日签到完成",
             "本次新签 $totalSignedAll 个吧，原已签 $totalAlreadyAll 个，失败 $totalFailedAll 个，共获 +$totalExpAll 经验"

@@ -2,6 +2,7 @@ package com.tiebatoolbox.android.bili.ui
 
 import android.annotation.SuppressLint
 import android.webkit.CookieManager
+import com.tiebatoolbox.android.clearLoginCookies
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -59,6 +60,8 @@ fun BiliWebLoginDialog(
     var hint by remember { mutableStateOf("请在 B 站官方登录页完成登录，登录成功后将自动提取 SESSDATA 与 bili_jct") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
+    fun clearSession() = clearLoginCookies("bilibili.com", listOf("www.bilibili.com", "m.bilibili.com", "api.bilibili.com", "passport.bilibili.com"), listOf("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"))
+
     fun tryExtractCookies(manualClick: Boolean = false) {
         if (captured) return
         val cm = CookieManager.getInstance()
@@ -72,8 +75,6 @@ fun BiliWebLoginDialog(
         val parsed = runCatching { BiliCookieParser.parseRawCookie(combined) }.getOrNull()
         if (parsed != null) {
             captured = true
-            cm.removeAllCookies(null)
-            cm.flush()
             onCredentialsCaptured(parsed.first, parsed.second)
         } else if (manualClick) {
             hint = "尚未检测到完整登录凭证（SESSDATA + bili_jct），请先完成 B 站登录后再点击读取"
@@ -83,10 +84,11 @@ fun BiliWebLoginDialog(
     DisposableEffect(Unit) {
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        cm.removeAllCookies(null)
-        cm.flush()
         onDispose {
+            captured = true
+            webViewRef?.stopLoading()
             webViewRef?.destroy()
+            clearSession()
             webViewRef = null
         }
     }
@@ -146,6 +148,8 @@ fun BiliWebLoginDialog(
                     factory = { ctx ->
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
                             settings.domStorageEnabled = true
                             settings.useWideViewPort = true
                             settings.loadWithOverviewMode = true
@@ -170,6 +174,7 @@ fun BiliWebLoginDialog(
                                 }
                             }
                             webViewRef = this
+                            clearSession()
                             loadUrl(BILI_LOGIN_URL)
                         }
                     }

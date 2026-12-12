@@ -21,6 +21,9 @@ import com.tiebatoolbox.android.bili.core.BiliExpClient
 import com.tiebatoolbox.android.bili.core.BiliRunRecord
 import com.tiebatoolbox.android.bili.core.BiliTime
 import java.util.Calendar
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import java.util.concurrent.TimeUnit
 
 class BiliDailyExpWorker(
@@ -30,6 +33,7 @@ class BiliDailyExpWorker(
 
     override suspend fun doWork(): Result {
         val store = BiliAccountStore(applicationContext)
+        if (!store.loadSchedule().first) return Result.success()
         val accounts = store.loadAccounts().toMutableList()
         if (accounts.isEmpty()) return Result.success()
         val config = store.loadConfig()
@@ -39,7 +43,9 @@ class BiliDailyExpWorker(
         var totalCoins = 0
 
         for (i in accounts.indices) {
+            currentCoroutineContext().ensureActive()
             val acc = accounts[i]
+            if (store.loadAccounts().none { it == acc }) continue
             try {
                 val res = BiliExpClient.runDailyTasks(acc, config)
                 val now = BiliTime.nowBeijing()
@@ -64,8 +70,10 @@ class BiliDailyExpWorker(
                         source = "每日定时"
                     )
                 )
-                okCount++
+                if (res.needsReview) failCount++ else okCount++
                 totalCoins += res.coinsTossed
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (e: Exception) {
                 val now = BiliTime.nowBeijing()
                 accounts[i] = acc.copy(
@@ -74,12 +82,13 @@ class BiliDailyExpWorker(
                 )
                 failCount++
             }
+            currentCoroutineContext().ensureActive()
+            store.updateResult(accounts[i])
         }
 
-        store.saveAccounts(accounts)
         postNotification(
             "B站每日经验任务完成",
-            "成功 $okCount 个账号，失败 $failCount 个，本次共投币 $totalCoins 枚"
+            "成功 $okCount 个账号，待检查 $failCount 个，本次共投币 $totalCoins 枚"
         )
         return Result.success()
     }
