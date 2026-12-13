@@ -12,8 +12,8 @@ android {
         applicationId = "com.tiebatoolbox.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 25
-        versionName = "1.4.7-neoncat"
+        versionCode = 26
+        versionName = "1.4.8-neoncat"
     }
 
     buildTypes {
@@ -52,6 +52,7 @@ android {
 }
 
 dependencies {
+    implementation("org.jcodec:jcodec:0.2.5")
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.13.1")

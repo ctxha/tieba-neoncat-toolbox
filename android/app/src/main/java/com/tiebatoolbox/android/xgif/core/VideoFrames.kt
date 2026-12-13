@@ -58,9 +58,13 @@ internal class GifFrames(out: OutputStream, val size: VideoSize, val timing: Gif
     }
 }
 
-internal class Plane420(private val bytes: ByteBuffer, private val rowStride: Int, private val pixelStride: Int) {
+internal class Plane420(private val bytes: ByteBuffer, private val rowStride: Int, private val pixelStride: Int, private val signed: Boolean = false) {
     private val start = bytes.position()
-    fun read(x: Int, y: Int) = bytes.get(start + y * rowStride + x * pixelStride).toInt() and 255
+    fun read(x: Int, y: Int): Int {
+        val value = bytes.get(start + y * rowStride + x * pixelStride).toInt()
+        // JCodec stores unsigned samples offset by 128, Android supplies raw bytes.
+        return if (signed) value + 128 else value and 255
+    }
 }
 
 // Flexible YUV420 can have row padding and interleaved chroma. Sample directly into

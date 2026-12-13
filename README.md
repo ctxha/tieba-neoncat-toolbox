@@ -31,7 +31,7 @@
 - **双形态自由切换**：
   - **免登录（公开推文）**：无需登录、无需 Cookie，直连 X 官方公开预览接口批量提取并去重下载动图；
   - **账号模式** 支持内置 X 网页登录，按当前账号的访问权限读取帖子。手动导入时如校验接口返回 404，仅临时使用，不显示为已绑定，也不会覆盖原先绑定的账号。
-- **Android 原生循环 GIF 转码**：无需安装 FFmpeg，内置 Android `MediaMetadataRetriever` + NeuQuant 256 色量化 + GIF89a 无限循环编码器，提供「**高清（宽 ≤960px，最高 20fps） / 均衡（≤720px 15fps）/ 小文件（≤480px 12fps）**」三档画质，长动图最多采样 220 帧，所有档位高度上限为 1920px。支持「同时保留 MP4」与「包含引用帖动图」。
+- **Android 原生循环 GIF 转码**：无需安装 FFmpeg，短 H.264 动图优先用内置 JCodec 在本机解码，超出限制或解码失败时改用 Android 系统取帧与 MediaCodec，再经 NeuQuant 量化生成无限循环 GIF89a，提供「**高清（宽 ≤960px，最高 20fps） / 均衡（≤720px 15fps）/ 小文件（≤480px 12fps）**」三档画质，长动图最多采样 220 帧，所有档位高度上限为 1920px。支持「同时保留 MP4」与「包含引用帖动图」。
 - **直存手机相册与一键分享**：Android 10 及以上自动去重并存入相册 `Pictures/X-GIF`（MP4 存入 `Movies/X-GIF`），Android 8、9 存入应用专属目录，完成后可在应用中查看与分享。
 
 ### 6. 黑色磨砂毛玻璃主题与自由调色
@@ -68,5 +68,7 @@
 cd android
 gradle testDebugUnitTest assembleRelease
 ```
+
+内置的 JCodec 0.2.5 保留[第三方许可声明](android/app/src/main/assets/licenses/JCodec.txt)。
 
 项目采用 [MIT 许可证](LICENSE)，贴吧客户端协议格式参考了 [aiotieba](https://github.com/lumina37/aiotieba)。

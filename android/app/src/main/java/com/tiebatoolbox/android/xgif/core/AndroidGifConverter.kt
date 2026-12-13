@@ -80,6 +80,22 @@ object AndroidGifConverter {
         onNotice: (String) -> Unit = {},
         onFrameProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ) = withContext(Dispatchers.Default) {
+        coroutineContext.ensureActive()
+        // Keep small clips independent of Android's media stack. Native retries truncate any partial GIF.
+        if (mp4File.length() in 12..SoftwareGif.MAX_BYTES) {
+            try {
+                SoftwareGif.convert(mp4File, gifFile, quality, onNotice, onFrameProgress)
+                coroutineContext.ensureActive()
+                if (gifFile.length() > 32L) return@withContext
+                onNotice("内置解码输出不完整，切换系统解码…")
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                onNotice("内置解码未完成（" + e.javaClass.simpleName + "），切换系统解码…")
+            } catch (_: LinkageError) {
+                onNotice("内置解码组件不可用，切换系统解码…")
+            }
+        }
         val unknown = VideoInfo(null, null)
         var meta = unknown
         try {
@@ -137,7 +153,10 @@ object AndroidGifConverter {
                     }
                 }
             } catch (fallback: ReadFailure) {
-                throw IOException("MP4 兼容解码失败，可勾选「同时保留 MP4」重试以保存原文件。", fallback)
+                val first = failure.cause?.javaClass?.simpleName
+                val second = fallback.cause?.javaClass?.simpleName
+                throw IOException("MP4 解码失败（$first / $second，" + mp4File.length() +
+                    " 字节）。可勾选「同时保留 MP4」保存原文件。", fallback)
                     .apply { addSuppressed(failure) }
             }
         }
