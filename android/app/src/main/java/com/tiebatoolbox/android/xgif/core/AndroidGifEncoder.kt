@@ -102,12 +102,21 @@ internal object AndroidGifMediaStore {
     }
 }
 
-internal class GifTiming(val durationMs: Long, fps: Int) {
+internal class GifTiming(val durationMs: Long, fps: Int, private val timestampsUs: LongArray? = null) {
     init { require(durationMs in 100..144000000 && fps in 1..50) { "无效的动图时长或帧率" } }
-    val count = (durationMs * fps / 1000L).coerceIn(1, 220).toInt()
-    fun sampleUs(i: Int) = durationMs * 1000L * i / count
+    private val limit = (durationMs * fps / 1000L).coerceIn(1, 220).toInt()
+    val count = timestampsUs?.size ?: limit
+    init {
+        if (timestampsUs != null) {
+            require(count in 1..limit && timestampsUs.first() == 0L)
+            require((0 until count).all { delay(it) > 0 })
+        }
+    }
+    fun sampleUs(i: Int) = timestampsUs?.get(i) ?: durationMs * 1000L * i / count
     // GIF delays are centiseconds. Round cumulative timestamps to avoid accumulated drift.
-    private fun ticks(i: Int) = ((durationMs * i + count * 5L) / (count * 10L)).toInt()
+    private fun ticks(i: Int) = if (timestampsUs != null && i < count) {
+        ((timestampsUs[i] + 5000L) / 10000L).toInt()
+    } else ((durationMs * i + count * 5L) / (count * 10L)).toInt()
     fun delay(i: Int) = ticks(i + 1) - ticks(i)
 }
 
