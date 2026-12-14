@@ -112,9 +112,9 @@ object WorkbookReport {
         val nGrade = groups.sumOf { it.gradedCount }
         val forumCount = groups.count { it.name.isNotEmpty() }
         val subtitleText = if (isDetail) {
-            "发言明细（${sortMode.label}）   /   按列筛选可查看单个吧或缺失等级的回复"
+            "发言明细（${sortMode.label}）   /   按列筛选可查看单个吧或缺失等级的发言"
         } else {
-            "按吧汇总（${sortMode.label}）   /   $totalCount 条回复     $forumCount 个吧     $nGrade 条有等级"
+            "按吧汇总（${sortMode.label}）   /   $totalCount 条发言     $forumCount 个吧     $nGrade 条有等级"
         }
 
         val updatedHeader = colsAndHeader.replace(

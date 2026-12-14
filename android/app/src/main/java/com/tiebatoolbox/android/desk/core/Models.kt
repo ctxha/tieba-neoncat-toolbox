@@ -12,6 +12,10 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
+enum class PostKind(val label: String) {
+    REPLIES("回复"), THREADS("主题帖"), IN_THREAD("帖内回复")
+}
+
 data class ReplyRecord(
     val pid: String,
     val type: String,
@@ -25,6 +29,9 @@ data class ReplyRecord(
     val levelSource: String,
     val observedAt: String
 ) {
+    val isThread: Boolean get() = type == PostKind.THREADS.label
+    val recordKey: String get() = if (isThread) "thread:$url" else "reply:$pid"
+
     val gradeInt: Int?
         get() = level.toIntOrNull()?.takeIf { it > 0 }
 
@@ -128,6 +135,7 @@ object Reports {
     fun buildTiebaAppDeepLink(reply: ReplyRecord): String? {
         val tid = extractThreadId(reply.url)
         if (tid <= 0L) return null
+        if (reply.isThread) return "com.baidu.tieba://unidispatch/pb?tid=$tid&kz=$tid"
         val query = try { URI(reply.url).rawQuery ?: "" } catch (_: Exception) { "" }
         val params = LinkedHashMap<String, String>()
         for (pair in query.split('&')) {
@@ -181,17 +189,18 @@ object Reports {
     fun writeDetailCsv(records: List<ReplyRecord>, output: OutputStream, includeLevel: Boolean = true) {
         output.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
         val writer = BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8))
+        val hasThreads = records.any { it.isThread }
         val headers = ArrayList<String>().apply {
-            add("回复ID")
+            add(if (hasThreads) "发言ID" else "回复ID")
             add("类型")
             add(if (includeLevel) "发言时间（北京时间）" else "时间（北京时间）")
             add("作者")
             add("贴吧")
             add("帖子标题")
-            add("回复内容")
+            add(if (hasThreads) "发言内容" else "回复内容")
             add("原帖链接")
             if (includeLevel) {
-                add("公开回复中的作者等级")
+                add(if (hasThreads) "公开作者等级" else "公开回复中的作者等级")
                 add("等级来源或缺失原因")
                 add("采集时间（北京时间）")
             }
@@ -227,25 +236,25 @@ object Reports {
         if (rows.isEmpty()) throw IOException("文件没有表头。")
         val header = rows[0]
         val grouped = header.contains("发言内容") && header.contains("发言涉及的吧")
-        if (!grouped && !header.contains("回复内容")) {
+        if (!header.contains("发言内容") && !header.contains("回复内容")) {
             throw IOException("请打开含有发言正文的明细或按吧统计 CSV。")
         }
         val keys = listOf(
-            "回复ID",
+            if (header.contains("发言ID")) "发言ID" else "回复ID",
             "类型",
             if (header.contains("发言时间（北京时间）")) "发言时间（北京时间）" else "时间（北京时间）",
             "作者",
             if (grouped) "发言涉及的吧" else "贴吧",
             "帖子标题",
-            if (grouped) "发言内容" else "回复内容",
+            if (header.contains("发言内容")) "发言内容" else "回复内容",
             "原帖链接",
-            if (grouped) "公开作者等级" else "公开回复中的作者等级",
+            if (header.contains("公开作者等级")) "公开作者等级" else "公开回复中的作者等级",
             if (grouped) "等级说明" else "等级来源或缺失原因",
             "采集时间（北京时间）"
         )
         val idx = keys.map { header.indexOf(it) }
         if (listOf(0, 2, 4, 6, 7).any { idx[it] < 0 }) {
-            throw IOException("明细缺少回复 ID、吧名、正文、发言时间或原帖链接。")
+            throw IOException("明细缺少发言 ID、吧名、正文、发言时间或原帖链接。")
         }
         val seen = HashSet<String>()
         val result = ArrayList<ReplyRecord>()
@@ -258,8 +267,9 @@ object Reports {
                 return if (i < 0) "" else unescapeCsvField(fields[i])
             }
             val pid = get(0)
-            if (pid.isBlank()) throw IOException("存在缺少回复 ID 的记录。")
-            if (!seen.add(pid)) continue
+            if (pid.isBlank()) throw IOException("存在缺少发言 ID 的记录。")
+            val key = if (get(1) == PostKind.THREADS.label) "thread:${get(7)}" else "reply:$pid"
+            if (!seen.add(key)) continue
             var forumName = get(4)
             if (grouped && forumName == MISSING_FORUM_LABEL) forumName = ""
             result.add(

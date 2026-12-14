@@ -33,7 +33,7 @@ internal object SoftwareGif {
 
     suspend fun convert(
         input: File, output: File, quality: XGifQuality,
-        notice: (String) -> Unit, progress: (Int, Int) -> Unit
+        notice: (String) -> Unit, progress: (Int, Int) -> Unit, clip: VideoClip? = null
     ) {
         require(input.length() in 12..MAX_BYTES)
         NIOUtils.readableChannel(input).use { channel ->
@@ -43,7 +43,7 @@ internal object SoftwareGif {
             require(meta.codec == Codec.H264 && meta.totalFrames in 1..1800)
             val ms = (meta.totalDuration * 1000).roundToLong()
             require(ms in 1..60000)
-            val grid = GifTiming(ms.coerceAtLeast(100), quality.targetFps)
+            val grid = clipTiming(ms.coerceAtLeast(100), quality.targetFps, clip)
             val rotation = when (meta.orientation) {
                 Orientation.D_90 -> 90
                 Orientation.D_180 -> 180
@@ -61,7 +61,7 @@ internal object SoftwareGif {
             }
             // Leave low-rate animations at their original cadence instead of alternating
             // 50 ms and 100 ms frame delays to approximate a 15 fps source on a 20 fps grid.
-            val timing = if (pts.size <= grid.count) {
+            val timing = if (clip == null && pts.size <= grid.count) {
                 val times = pts.sortedArray()
                 val base = times.first()
                 for (i in times.indices) times[i] -= base
@@ -92,7 +92,7 @@ internal object SoftwareGif {
                     val target = raw.oriented(rotation).fit(quality.maxWidth)
                     val frames = writer ?: GifFrames(out, target, timing).also {
                         writer = it
-                        notice("内置解码 · " + target.w + "×" + target.h + " · " + ms + " ms")
+                        notice("内置解码 · " + target.w + "×" + target.h + " · " + timing.durationMs + " ms")
                     }
                     require(target == frames.size)
                     val area = target.w * target.h

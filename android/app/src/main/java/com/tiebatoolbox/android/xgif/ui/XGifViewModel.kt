@@ -1,6 +1,8 @@
 package com.tiebatoolbox.android.xgif.ui
 
 import android.app.Application
+import android.net.Uri
+import com.tiebatoolbox.android.xgif.core.VideoClip
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tiebatoolbox.android.xgif.core.AndroidGifConverter
@@ -40,15 +42,19 @@ data class XGifUiState(
     val quality: XGifQuality = XGifQuality.BALANCED,
     val keepMp4: Boolean = false,
     val includeQuoted: Boolean = false,
+    val videoMode: Boolean = false,
+    val clipStart: String = "0",
+    val clipLength: String = "6",
     val isBusy: Boolean = false,
     val isVerifyingAccount: Boolean = false,
     val progressCurrent: Int = 0,
     val progressTotal: Int = 0,
-    val statusText: String = "免登录可下载公开帖动图。账号模式仅能访问当前账号有权查看的内容。",
+    val statusText: String = "免登录可下载公开帖动图和视频。账号模式仅能访问当前账号有权查看的内容。",
     val statusTone: XGifTone = XGifTone.READY,
     val logs: List<XGifLogEntry> = emptyList(),
     val savedItems: List<XGifSavedItem> = emptyList()
 ) {
+    val clip: VideoClip? get() = VideoClip.parse(clipStart, clipLength)
     val parsedIds: List<String> get() = XClient.parseTweetIds(input)
 }
 
@@ -132,6 +138,15 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.isBusy) return
         store.saveQuality(quality)
         _state.update { it.copy(quality = quality) }
+    }
+
+    fun setVideoMode(enabled: Boolean) {
+        _state.update { if (it.isBusy) it else it.copy(videoMode = enabled) }
+    }
+
+    fun setClip(start: String, length: String) {
+        if (start.length > 9 || length.length > 5) return
+        _state.update { if (it.isBusy) it else it.copy(clipStart = start, clipLength = length) }
     }
 
     fun setKeepMp4(keep: Boolean) {
@@ -251,6 +266,7 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
+        val clip = if (current.videoMode) current.clip ?: return else null
         val quality = current.quality
         val keepMp4 = current.keepMp4
         val includeQuoted = current.includeQuoted
@@ -274,6 +290,7 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
             var failedCount = 0
 
             try {
+                if (clip != null) appendLog("视频片段 · 从 ${current.clipStart} 秒开始，最多 ${current.clipLength} 秒")
                 appendLog("启动批量下载：共 ${ids.size} 条推文 · ${activeMode.label} · ${quality.label}")
                 for ((idx, tweetId) in ids.withIndex()) {
                     coroutineContext.ensureActive()
@@ -291,21 +308,22 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                     try {
                         var sourceLabel = if (activeMode == XAccessMode.LOGIN) "账号模式" else "免登录"
                         val urls = if (activeMode == XAccessMode.LOGIN && activeAccount != null) {
-                            XClient.fetchGifUrlsAuthenticated(tweetId, activeAccount, includeQuoted) {
+                            XClient.fetchGifUrlsAuthenticated(tweetId, activeAccount, includeQuoted, current.videoMode) {
                                 sourceLabel = "公开预览"
                                 appendLog("  账号请求未取得结果，本条使用公开预览。")
                             }
                         } else {
-                            XClient.fetchGifUrlsGuest(tweetId, includeQuoted)
+                            XClient.fetchGifUrlsGuest(tweetId, includeQuoted, current.videoMode)
                         }
                         if (urls.isEmpty()) {
                             skippedCount++
-                            appendLog("  未发现标为 GIF 的动图，已跳过")
+                            appendLog(if (clip != null) "  未找到可下载的普通 MP4 视频，请检查帖子或切换到提取动图。"
+                                else "  未找到原生动图，普通视频请选择「视频转 GIF」。")
                         }
                         for ((mediaIdx, mp4Url) in urls.withIndex()) {
                             coroutineContext.ensureActive()
-                            val baseName = "X_${tweetId}_${mediaIdx + 1}"
-                            val gifName = "${baseName}${quality.fileSuffix}.gif"
+                            val baseName = "X_${tweetId}_${mediaIdx + 1}" + if (clip == null) "" else "_video"
+                            val gifName = "${baseName}${clip?.suffix.orEmpty()}${quality.fileSuffix}.gif"
                             val mp4Name = "${baseName}.mp4"
 
                             val tempDir = File(appContext.cacheDir, "xgif_${UUID.randomUUID()}")
@@ -322,7 +340,7 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                                     continue
                                 }
                                 if (!tempDir.mkdirs()) throw java.io.IOException("无法建立缓存目录。")
-                                _state.update { it.copy(statusText = "$stepLabel 正在下载动图 $baseName…") }
+                                _state.update { it.copy(statusText = "$stepLabel 正在下载 MP4 $baseName…") }
                                 appendLog("  正在下载 $baseName…")
                                 stage = "下载 MP4"
                                 XClient.downloadMp4(mp4Url, tempMp4)
@@ -343,7 +361,7 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                                 val gif = existing ?: run {
                                     appendLog("  正在转为循环 GIF…")
                                     stage = "转换 GIF"
-                                    AndroidGifConverter.convertMp4ToGif(tempMp4, tempGif, quality,
+                                    AndroidGifConverter.convertMp4ToGif(tempMp4, tempGif, quality, clip = clip,
                                         onNotice = { appendLog("  $it") }) { cur, total ->
                                         _state.update { it.copy(statusText = "$stepLabel 转码 GIF $baseName（$cur / $total 帧）") }
                                     }
@@ -364,7 +382,9 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                                 throw cancel
                             } catch (e: Exception) {
                                 if (mp4Added) partialCount++ else failedCount++
-                                appendLog("  $stage 失败：${e.message ?: "转码或写入失败"}", isError = true)
+                                val hint = if (!keepMp4 && stage == "转换 GIF" && e !is com.tiebatoolbox.android.xgif.core.ClipRangeException)
+                                    " 可勾选「同时保留 MP4」保存原视频。" else ""
+                                appendLog("  $stage 失败：${e.message ?: "转码或写入失败"}$hint", isError = true)
                             } finally {
                                 runCatching { tempMp4.delete() }
                                 runCatching { tempGif.delete() }
@@ -399,6 +419,59 @@ class XGifViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(statusText = stopped, statusTone = XGifTone.WARN) }
                 throw cancel
             } finally {
+                _state.update { it.copy(isBusy = false) }
+            }
+        }
+    }
+
+    fun convertLocalVideo(uri: Uri) {
+        val current = _state.value
+        if (current.isBusy || current.isVerifyingAccount || !current.videoMode) return
+        val clip = current.clip ?: return
+        val app = getApplication<Application>()
+        _state.update { it.copy(isBusy = true, progressCurrent = 0, progressTotal = 1, logs = emptyList(),
+            statusText = "正在读取所选视频…", statusTone = XGifTone.BUSY) }
+        activeJob = viewModelScope.launch(Dispatchers.IO) {
+            val folder = File(app.cacheDir, "xgif_${UUID.randomUUID()}")
+            try {
+                check(folder.mkdir()) { "无法建立缓存目录" }
+                val source = File(folder, "input.mp4")
+                val output = File(folder, "output.gif")
+                app.contentResolver.openInputStream(uri)?.use { stream ->
+                    source.outputStream().use { dest ->
+                        val buf = ByteArray(65536)
+                        var total = 0L
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val count = stream.read(buf)
+                            if (count < 0) break
+                            total += count
+                            check(total <= 128L * 1024 * 1024) { "本地视频超过 128 MB，请先裁剪。" }
+                            dest.write(buf, 0, count)
+                        }
+                    }
+                } ?: error("无法打开所选视频")
+                appendLog("本地视频 · 从 ${current.clipStart} 秒开始，最多 ${current.clipLength} 秒")
+                AndroidGifConverter.convertMp4ToGif(source, output, current.quality, clip,
+                    onNotice = { appendLog(it) }) { frame, count ->
+                    _state.update { it.copy(statusText = "正在转换本地视频（$frame / $count 帧）") }
+                }
+                coroutineContext.ensureActive()
+                val name = "Clip_${System.currentTimeMillis()}${clip.suffix}${current.quality.fileSuffix}.gif"
+                val gif = AndroidGifMediaStore.save(app, output, name)
+                val item = XGifSavedItem(name, "", name, gif.uri.toString(), gif.size, false, "本地视频")
+                appendLog("已保存 ${AndroidGifMediaStore.location}/$name")
+                _state.update { it.copy(progressCurrent = 1, statusTone = XGifTone.SUCCESS,
+                    statusText = "视频已转为 GIF 并保存", savedItems = (listOf(item) + it.savedItems).take(30)) }
+            } catch (cancel: CancellationException) {
+                _state.update { it.copy(statusText = "已停止转换", statusTone = XGifTone.WARN) }
+                throw cancel
+            } catch (e: Exception) {
+                val msg = "视频转换失败：${e.message ?: "请确认所选文件可播放"}"
+                appendLog(msg, isError = true)
+                _state.update { it.copy(statusText = msg, statusTone = XGifTone.ERROR) }
+            } finally {
+                folder.deleteRecursively()
                 _state.update { it.copy(isBusy = false) }
             }
         }

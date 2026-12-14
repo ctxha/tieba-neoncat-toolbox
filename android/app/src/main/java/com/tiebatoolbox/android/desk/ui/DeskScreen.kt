@@ -1,5 +1,14 @@
 package com.tiebatoolbox.android.desk.ui
 
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import com.tiebatoolbox.android.desk.core.PostKind
+import com.tiebatoolbox.android.desk.core.ResolvedAccount
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -148,6 +157,14 @@ fun TiebaDeskApp(
     modifier: Modifier = Modifier
 ) {
     val state by vm.state.collectAsState()
+    val avatar = state.displayedAccount?.let { account ->
+        key(account) {
+            val image by produceState<ImageBitmap?>(null, account) {
+                value = withContext(Dispatchers.IO) { loadAvatar(account) }
+            }
+            image
+        }
+    }
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
@@ -370,6 +387,9 @@ fun TiebaDeskApp(
             item(key = "collect-card") {
                 CollectCard(
                     state = state,
+                    avatar = avatar,
+                    onKindChange = vm::setQueryKind,
+                    onThreadChange = vm::setThreadInput,
                     onChannelChange = vm::setSearchChannel,
                     onTargetChange = vm::setTargetInput,
                     onVerifyToggle = vm::setVerifyGrades,
@@ -420,7 +440,7 @@ fun TiebaDeskApp(
                 val groups = state.visibleGroups
                 if (groups.isEmpty()) {
                     item(key = "empty-forums") {
-                        EmptyStateCard(hasData = state.records.isNotEmpty())
+                        EmptyStateCard(state)
                     }
                 } else {
                     items(groups, key = { "forum:${it.name}" }) { group ->
@@ -440,10 +460,10 @@ fun TiebaDeskApp(
                 val replies = state.visibleReplies
                 if (replies.isEmpty()) {
                     item(key = "empty-posts") {
-                        EmptyStateCard(hasData = state.records.isNotEmpty())
+                        EmptyStateCard(state)
                     }
                 } else {
-                    items(replies, key = { "reply:${it.pid}" }) { reply ->
+                    items(replies, key = { it.recordKey }) { reply ->
                         ReplyItemCard(
                             reply = reply,
                             onClick = { selectedReply = reply }
@@ -514,19 +534,21 @@ fun TiebaDeskApp(
             }
         }
 
+        val inThread = state.resultKind == PostKind.IN_THREAD
         ReplyDetailSheet(
             reply = activeReply,
+            inThread = inThread,
             onDismiss = { selectedReply = null },
             onCopyContent = { text ->
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("贴吧回复正文", text))
+                cm.setPrimaryClip(ClipData.newPlainText("贴吧发言正文", text))
                 Toast.makeText(context, "已复制发言正文", Toast.LENGTH_SHORT).show()
             },
             onCopyLink = { reply ->
-                val link = Reports.cleanThreadUrl(reply.url) ?: reply.url
+                val link = if (inThread) reply.url else Reports.cleanThreadUrl(reply.url) ?: reply.url
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("贴吧原帖链接", link))
-                Toast.makeText(context, "已复制主帖链接，可直接粘贴到贴吧 App 或浏览器", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, if (inThread) "已复制回复链接" else "已复制主帖链接，可直接粘贴到贴吧 App 或浏览器", Toast.LENGTH_SHORT).show()
             },
             onOpenInApp = { reply -> openInTiebaApp(reply) },
             onOpenInBrowser = { reply ->
@@ -570,7 +592,7 @@ private fun HeaderBar(
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "贴吧回复工作台",
+                            text = "贴吧发言查询",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             color = NeonColors.Ink,
@@ -705,9 +727,170 @@ private fun NeonCatBadgeIcon(modifier: Modifier = Modifier) {
     }
 }
 
+private suspend fun loadAvatar(account: ResolvedAccount): ImageBitmap? {
+    try {
+        val bytes = TiebaClient.fetchAvatar(account) ?: return null
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        if (opts.outWidth !in 1..4096 || opts.outHeight !in 1..4096) return null
+        opts.inJustDecodeBounds = false
+        opts.inSampleSize = 1
+        while (maxOf(opts.outWidth, opts.outHeight) / opts.inSampleSize > 512) opts.inSampleSize *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        return null
+    }
+}
+
+@Composable
+private fun ProfileDialog(
+    input: String,
+    channel: SearchChannel,
+    initial: ResolvedAccount?,
+    initialAvatar: ImageBitmap?,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    var account by remember { mutableStateOf(initial) }
+    var image by remember { mutableStateOf(initialAvatar) }
+    var attempt by remember { mutableStateOf(0) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(attempt) {
+        error = null
+        loading = true
+        try {
+            val profile = account ?: withContext(Dispatchers.IO) {
+                TiebaClient.resolveAccount(input, channel, profileOnly = true)
+            }
+            account = profile
+            if (image == null) image = withContext(Dispatchers.IO) { loadAvatar(profile) }
+            if (image == null) error = "头像暂时不可用"
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "未能读取名片"
+        } finally {
+            loading = false
+        }
+    }
+    fun copyField(label: String, value: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, value))
+        Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
+    }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("贴吧名片") },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (loading && account == null) Text("正在读取公开资料…")
+                account?.let { profile ->
+                    val name = profile.displayName.trim().ifEmpty { "未提供昵称" }
+                    Box(Modifier.size(132.dp).clip(CircleShape).background(NeonColors.BrandTint),
+                        contentAlignment = Alignment.Center) {
+                        val bitmap = image ?: initialAvatar
+                        if (bitmap != null) Image(bitmap, "账号头像", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        else Text(name.substring(0, name.offsetByCodePoints(0, 1)), color = NeonColors.BrandText,
+                            fontSize = 44.sp, fontWeight = FontWeight.Bold)
+                    }
+                    val label = if (profile.tiebaId.isBlank()) "UID" else "贴吧 ID"
+                    val number = profile.tiebaId.ifBlank { profile.uid.toString() }
+                    Text(name, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text("$label  $number", fontSize = 14.sp)
+                    Row {
+                        if (name != "未提供昵称") TextButton(onClick = { copyField("昵称", name) }) { Text("复制昵称") }
+                        TextButton(onClick = { copyField(label, number) }) { Text("复制$label") }
+                    }
+                }
+                error?.let { Text(it, fontSize = 13.sp) }
+            }
+        },
+        dismissButton = {
+            if (!loading && error != null) TextButton(onClick = { attempt++ }) { Text("重试") }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("关闭") } }
+    )
+}
+
+@Composable
+private fun AccountSummary(account: ResolvedAccount, avatar: ImageBitmap?, kind: PostKind?, onView: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(NeonColors.SurfaceAlt).clickable(onClickLabel = "查看名片", onClick = onView).padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(Modifier.size(52.dp).border(1.dp, NeonColors.BorderStrong, CircleShape)
+            .padding(2.dp).clip(CircleShape).background(NeonColors.BrandTint), contentAlignment = Alignment.Center) {
+            if (avatar != null) {
+                Image(avatar, "账号头像", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else {
+                val name = account.displayName.trim().ifEmpty { "贴" }
+                Text(name.substring(0, name.offsetByCodePoints(0, 1)), color = NeonColors.BrandText,
+                    fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            Text(account.displayName, color = NeonColors.Ink, fontWeight = FontWeight.Bold,
+                fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(if (account.tiebaId.isNotBlank()) "贴吧 ID  ${account.tiebaId}" else "UID  ${account.uid}",
+                color = NeonColors.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (kind != null) {
+            PillTag(if (kind == PostKind.IN_THREAD) kind.label else "公开${kind.label}", NeonColors.BrandText, NeonColors.BrandTint, NeonColors.BorderStrong)
+        }
+    }
+}
+
+@Composable
+private fun <T> QueryOptions(
+    options: List<T>, selection: T, enabled: Boolean, label: (T) -> String, select: (T) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(9.dp))
+            .background(NeonColors.SegmentTrack)
+            .border(1.dp, NeonColors.Border, RoundedCornerShape(9.dp))
+            .padding(3.dp)
+    ) {
+        for (ch in options) {
+            val selected = selection == ch
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (selected) NeonColors.SegmentActive else Color.Transparent)
+                    .then(if (selected) Modifier.border(1.dp, NeonColors.BorderStrong, RoundedCornerShape(7.dp)) else Modifier)
+                    .clickable(enabled = enabled) { select(ch) }
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label(ch),
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (selected) NeonColors.BrandText else NeonColors.Muted,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun CollectCard(
     state: DeskUiState,
+    avatar: ImageBitmap?,
+    onKindChange: (PostKind) -> Unit,
+    onThreadChange: (String) -> Unit,
     onChannelChange: (SearchChannel) -> Unit,
     onTargetChange: (String) -> Unit,
     onVerifyToggle: (Boolean) -> Unit,
@@ -718,6 +901,12 @@ private fun CollectCard(
         if (state.searchChannel == SearchChannel.TIEBA_ID) {
             TiebaClient.extractTiebaIdDigits(state.targetInput)
         } else ""
+    }
+    var showProfile by remember(state.targetInput, state.searchChannel) { mutableStateOf(false) }
+    if (showProfile) {
+        ProfileDialog(state.targetInput.trim(), state.searchChannel, state.displayedAccount, avatar) {
+            showProfile = false
+        }
     }
     val placeholderText = when (state.searchChannel) {
         SearchChannel.TIEBA_ID -> "粘贴含数字贴吧 ID 的文本（自动提数，限 50 字）"
@@ -740,6 +929,11 @@ private fun CollectCard(
                     fontWeight = FontWeight.SemiBold,
                     color = NeonColors.Ink
                 )
+                TextButton(
+                    enabled = !state.isBusy && state.targetInput.isNotBlank() &&
+                        (state.searchChannel != SearchChannel.TIEBA_ID || extractedId.isNotEmpty()),
+                    onClick = { showProfile = true }
+                ) { Text("查看名片", fontSize = 13.sp) }
                 if (state.searchChannel == SearchChannel.TIEBA_ID) {
                     Text(
                         text = "${state.targetInput.length}/${TiebaClient.TIEBA_ID_MAX_CHARS}",
@@ -749,37 +943,7 @@ private fun CollectCard(
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(NeonColors.SegmentTrack)
-                    .border(1.dp, NeonColors.Border, RoundedCornerShape(9.dp))
-                    .padding(3.dp)
-            ) {
-                for (ch in SearchChannel.entries) {
-                    val selected = state.searchChannel == ch
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(if (selected) NeonColors.SegmentActive else Color.Transparent)
-                            .then(if (selected) Modifier.border(1.dp, NeonColors.BorderStrong, RoundedCornerShape(7.dp)) else Modifier)
-                            .clickable(enabled = !state.isBusy) { onChannelChange(ch) }
-                            .padding(vertical = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = ch.label,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) NeonColors.BrandText else NeonColors.Muted,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-            }
+            QueryOptions(SearchChannel.entries, state.searchChannel, !state.isBusy, { it.label }, onChannelChange)
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(
                 value = state.targetInput,
@@ -826,6 +990,42 @@ private fun CollectCard(
                 )
             }
             Spacer(modifier = Modifier.height(10.dp))
+            QueryOptions(PostKind.entries, state.queryKind, !state.isBusy, {
+                when (it) {
+                    PostKind.REPLIES -> "回复·楼中楼"
+                    PostKind.THREADS -> "主题帖（一楼）"
+                    PostKind.IN_THREAD -> "按原帖查"
+                }
+            }, onKindChange)
+            if (state.queryKind == PostKind.IN_THREAD) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = state.threadInput,
+                    onValueChange = onThreadChange,
+                    enabled = !state.isBusy,
+                    singleLine = true,
+                    placeholder = { Text("粘贴一条贴吧帖子链接", color = NeonColors.Faint, fontSize = 13.sp) },
+                    trailingIcon = {
+                        if (state.threadInput.isNotEmpty() && !state.isBusy) {
+                            IconButton(onClick = { onThreadChange("") }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "清空链接", tint = NeonColors.Muted)
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = NeonColors.Ink, unfocusedTextColor = NeonColors.Ink,
+                        focusedBorderColor = NeonColors.BrandText, unfocusedBorderColor = NeonColors.BorderStrong,
+                        focusedContainerColor = NeonColors.SurfaceAlt, unfocusedContainerColor = NeonColors.SurfaceAlt
+                    ),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { onStart() }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(4.dp))
+                Text("仅查该账号在这篇帖子里的公开回复，含楼中楼。", fontSize = 12.sp, color = NeonColors.Muted)
+            }
+            Spacer(modifier = Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -861,7 +1061,7 @@ private fun CollectCard(
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("开始采集", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(if (state.queryKind == PostKind.IN_THREAD) "查此帖" else "查${state.queryKind.label}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     }
                 } else {
                     OutlinedButton(
@@ -880,6 +1080,10 @@ private fun CollectCard(
                     }
                 }
             }
+            state.displayedAccount?.let { account ->
+                Spacer(Modifier.height(10.dp))
+                AccountSummary(account, avatar, state.resultKind) { showProfile = true }
+            }
             AnimatedVisibility(visible = state.isBusy) {
                 LinearProgressIndicator(
                     modifier = Modifier
@@ -897,12 +1101,26 @@ private fun CollectCard(
 
 @Composable
 private fun KpiGrid(state: DeskUiState) {
+    if (state.listHidden && state.records.isEmpty()) {
+        FrostedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("${state.resultKind?.label}列表受限", color = NeonColors.Amber, fontWeight = FontWeight.Bold)
+                Text(
+                    if (state.resultKind == PostKind.REPLIES)
+                        "贴吧隐藏了主页回复列表，无法统计回复数。公开原帖内仍可能看到评论。"
+                    else "贴吧隐藏了主页主题帖列表，无法统计主题帖数。",
+                    color = NeonColors.InkSoft, fontSize = 13.sp
+                )
+            }
+        }
+        return
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         KpiCard(
-            label = "公开回复",
+            label = state.resultKind?.let { if (it == PostKind.IN_THREAD) it.label else "公开${it.label}" } ?: "公开发言",
             value = state.totalCount.toString(),
             accent = NeonColors.Brand,
             valueColor = NeonColors.Ink,
@@ -1282,7 +1500,7 @@ private fun ForumGroupCard(group: ForumGroup, onClick: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("回复 ${group.replies.size}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = NeonColors.InkSoft)
+                    Text("发言 ${group.replies.size}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = NeonColors.InkSoft)
                     Text("有等级 ${group.gradedCount}", fontSize = 12.sp, color = NeonColors.Emerald)
                     if (group.missingCount > 0) {
                         Text("缺等级 ${group.missingCount}", fontSize = 12.sp, color = NeonColors.Amber)
@@ -1341,6 +1559,11 @@ private fun ReplyItemCard(reply: ReplyRecord, onClick: () -> Unit) {
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(text = reply.time.take(16), fontSize = 11.sp, color = NeonColors.Faint)
             }
+            if (reply.isThread && reply.title.isNotBlank()) {
+                Spacer(Modifier.height(7.dp))
+                Text(reply.title, fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold,
+                    color = NeonColors.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             Spacer(modifier = Modifier.height(7.dp))
             Text(
                 text = reply.content.ifBlank { "（无文本内容）" },
@@ -1350,7 +1573,7 @@ private fun ReplyItemCard(reply: ReplyRecord, onClick: () -> Unit) {
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
-            if (reply.title.isNotBlank()) {
+            if (!reply.isThread && reply.title.isNotBlank()) {
                 Spacer(modifier = Modifier.height(5.dp))
                 Text(
                     text = "原帖：${reply.title}",
@@ -1375,7 +1598,21 @@ private fun ReplyItemCard(reply: ReplyRecord, onClick: () -> Unit) {
 }
 
 @Composable
-private fun EmptyStateCard(hasData: Boolean) {
+private fun EmptyStateCard(state: DeskUiState) {
+    val (title, hint) = when {
+        state.records.isNotEmpty() -> "没有匹配的记录" to "试试清空搜索关键词或切换贴吧筛选"
+        state.isBusy -> "正在读取…" to state.statusText
+        state.listHidden -> "无法从主页读取${state.resultKind?.label}" to
+            "各列表的可见范围可能不同，可以切换查询类型。"
+        state.statusTone == StatusTone.ERROR -> "查询未完成" to state.statusText
+        state.statusTone == StatusTone.WARN -> "暂无记录" to state.statusText
+        state.currentAccount != null && state.resultKind == PostKind.THREADS ->
+            "未查到公开主题帖" to "这里只显示该账号自己发的一楼，参与讨论的帖子可切换到回复查询。"
+        state.currentAccount != null && state.resultKind == PostKind.IN_THREAD ->
+            "该帖未查到匹配的回复" to "请核对账号和原帖链接。仅能读取原帖公开展示的内容。"
+        state.currentAccount != null -> "主页未查到公开回复" to "主页列表可能不完整。有帖子链接时，可用「按原帖查」核对楼层和楼中楼。"
+        else -> "等待开始查询" to "输入个人主页链接、数字贴吧 ID 或用户名，也可以打开本地 CSV。"
+    }
     FrostedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp)
@@ -1387,14 +1624,14 @@ private fun EmptyStateCard(hasData: Boolean) {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = if (hasData) "没有匹配的记录" else "等待开始采集",
+                text = title,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = NeonColors.InkSoft
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = if (hasData) "试试清空搜索关键词或切换贴吧筛选" else "输入个人主页链接、数字贴吧 ID 或用户名开始采集，或点击右上角打开本地 CSV",
+                text = hint,
                 fontSize = 12.5.sp,
                 color = NeonColors.Muted
             )
@@ -1463,6 +1700,7 @@ private fun PillTag(text: String, fg: Color, bg: Color, border: Color) {
 @Composable
 private fun ReplyDetailSheet(
     reply: ReplyRecord,
+    inThread: Boolean,
     onDismiss: () -> Unit,
     onCopyContent: (String) -> Unit,
     onCopyLink: (ReplyRecord) -> Unit,
@@ -1505,7 +1743,7 @@ private fun ReplyDetailSheet(
             if (reply.title.isNotBlank()) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "原帖标题：${reply.title}",
+                    text = if (reply.isThread) reply.title else "原帖标题：${reply.title}",
                     fontSize = 12.5.sp,
                     color = NeonColors.InkSoft
                 )
@@ -1589,7 +1827,7 @@ private fun ReplyDetailSheet(
                 ) {
                     Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("复制主帖链接", maxLines = 1, softWrap = false)
+                    Text(if (inThread) "复制回复链接" else "复制主帖链接", maxLines = 1, softWrap = false)
                 }
             }
             Spacer(modifier = Modifier.height(14.dp))

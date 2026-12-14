@@ -115,7 +115,8 @@ object XClient {
         return bestUrl
     }
 
-    internal fun extractGifUrlsFromSyndication(obj: JSONObject, includeQuoted: Boolean): List<String> {
+    internal fun extractGifUrlsFromSyndication(obj: JSONObject, includeQuoted: Boolean, videoMode: Boolean = false): List<String> {
+        val mediaType = if (videoMode) "video" else "animated_gif"
         val result = ArrayList<String>()
         val posts = buildList {
             add(obj)
@@ -127,31 +128,38 @@ object XClient {
             if (details != null) {
                 for (i in 0 until details.length()) {
                     val media = details.optJSONObject(i) ?: continue
-                    if (media.optString("type") == "animated_gif") {
+                    if (media.optString("type") == mediaType) {
                         links.add(bestMp4Variant(media.optJSONObject("video_info")))
                     }
                 }
             }
             val video = post.optJSONObject("video")
-            if (video != null && video.optString("contentType") == "gif") {
+            val altType = video?.optString("contentType").orEmpty()
+            val useAlt = if (videoMode) {
+                altType in setOf("video", "video/mp4", "media") && video?.optBoolean("isGif") != true
+            } else altType == "gif"
+            if (useAlt && (details == null || details.length() == 0 || links.isNotEmpty())) {
                 val alt = bestMp4Variant(video)
                 if (links.isEmpty()) links.add(alt)
                 else if (links.size == 1 && links[0] == null) links[0] = alt
             }
             for (link in links) {
-                if (link == null) throw IOException("已检测到动图，但预览缺少可下载的 MP4。")
+                if (link == null) {
+                    if (videoMode) continue
+                    throw IOException("已检测到动图，但预览缺少可下载的 MP4。")
+                }
                 if (link !in result) result.add(link)
             }
         }
         return result
     }
 
-    internal fun extractGifUrlsFromGraphql(root: JSONObject, targetTweetId: String, includeQuoted: Boolean): List<String> {
-        return readTweet(root, targetTweetId, includeQuoted) ?: throw IOException("未取得目标帖，无法确认动图。")
+    internal fun extractGifUrlsFromGraphql(root: JSONObject, targetTweetId: String, includeQuoted: Boolean, videoMode: Boolean = false): List<String> {
+        return readTweet(root, targetTweetId, includeQuoted, videoMode) ?: throw IOException("未取得目标帖，无法确认媒体。")
     }
 
-    // Null means no matching post. An empty list means a real post with no GIF.
-    internal fun readTweet(root: JSONObject, targetTweetId: String, includeQuoted: Boolean): List<String>? {
+    // Null means no matching post. An empty list means a real post with no selected media.
+    internal fun readTweet(root: JSONObject, targetTweetId: String, includeQuoted: Boolean, videoMode: Boolean = false): List<String>? {
         val result = LinkedHashSet<String>()
         fun matchesTarget(item: JSONObject): Boolean {
             val obj = item.optJSONObject("tweet") ?: item
@@ -178,7 +186,9 @@ object XClient {
             if (extMedia != null) {
                 for (i in 0 until extMedia.length()) {
                     val m = extMedia.optJSONObject(i) ?: continue
-                    if (m.optString("type") == "animated_gif") {
+                    if (videoMode && m.optString("type") == "video") {
+                        bestMp4Variant(m.optJSONObject("video_info"))?.let { result.add(it) }
+                    } else if (!videoMode && m.optString("type") == "animated_gif") {
                         result.add(bestMp4Variant(m.optJSONObject("video_info"))
                             ?: throw IOException("X 返回了动图，但没有可用的 MP4 地址。"))
                     }
@@ -374,7 +384,7 @@ object XClient {
         }
     }
 
-    suspend fun fetchGifUrlsGuest(tweetId: String, includeQuoted: Boolean): List<String> {
+    suspend fun fetchGifUrlsGuest(tweetId: String, includeQuoted: Boolean, videoMode: Boolean = false): List<String> {
         val url = "https://cdn.syndication.twimg.com/tweet-result?id=$tweetId&token=${computeSyndicationToken(tweetId)}"
         var lastError: Exception? = null
         for (attempt in 0..1) {
@@ -392,7 +402,7 @@ object XClient {
                 if (obj.optString("id_str") != tweetId || obj.optString("__typename") != "Tweet") {
                     throw IOException("公开预览不可用（帖子可能受限或需要登录，可切换至账号模式）。")
                 }
-                return extractGifUrlsFromSyndication(obj, includeQuoted)
+                return extractGifUrlsFromSyndication(obj, includeQuoted, videoMode)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: IOException) {
@@ -411,6 +421,7 @@ object XClient {
         tweetId: String,
         account: XAccount,
         includeQuoted: Boolean,
+        videoMode: Boolean = false,
         onPublicFallback: () -> Unit = {}
     ): List<String> {
         val headers = authHeaders(account)
@@ -438,7 +449,7 @@ object XClient {
                 !in 200..299 -> return null
             }
             val body = runCatching { JSONObject(reply.body) }.getOrNull() ?: return null
-            return readTweet(body, tweetId, includeQuoted)
+            return readTweet(body, tweetId, includeQuoted, videoMode)
         }
 
         for (qid in restIds) {
@@ -458,7 +469,7 @@ object XClient {
             read("https://x.com/i/api/graphql/$qid/TweetDetail?variables=$detailVars&features=$featuresEnc")?.let { return it }
         }
         read("https://api.x.com/1.1/statuses/show.json?id=$tweetId&tweet_mode=extended&include_ext_alt_text=true")?.let { return it }
-        val guest = fetchGifUrlsGuest(tweetId, includeQuoted)
+        val guest = fetchGifUrlsGuest(tweetId, includeQuoted, videoMode)
         onPublicFallback()
         return guest
     }
@@ -508,7 +519,7 @@ object XClient {
                 val header = ByteArray(8)
                 destFile.inputStream().use { it.read(header) }
                 if (String(header, 4, 4, Charsets.US_ASCII) != "ftyp") {
-                    throw IOException("下载的文件不是有效的 MP4 动图。")
+                    throw IOException("下载的文件不是有效的 MP4 文件。")
                 }
                 return@withContext
             } catch (cancel: CancellationException) {

@@ -4,11 +4,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.tiebatoolbox.android.desk.core.ForumGroup
 import com.tiebatoolbox.android.desk.core.ForumSortMode
+import com.tiebatoolbox.android.desk.core.PostKind
 import com.tiebatoolbox.android.desk.core.PublicGrades
+import com.tiebatoolbox.android.desk.core.ResolvedAccount
 import com.tiebatoolbox.android.desk.core.ReplyRecord
 import com.tiebatoolbox.android.desk.core.Reports
 import com.tiebatoolbox.android.desk.core.SearchChannel
+import com.tiebatoolbox.android.desk.core.ThreadReplySource
 import com.tiebatoolbox.android.desk.core.TiebaClient
+import com.tiebatoolbox.android.experience.extractThreadIds
 import com.tiebatoolbox.android.desk.core.WorkbookReport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -41,10 +45,20 @@ data class DeskUiState(
     val searchQuery: String = "",
     val selectedForum: String? = null, // null = all, "" = missing forum
     val onlyMissing: Boolean = false,
-    val fileLabel: String = "贴吧公开回复",
-    val currentPortrait: String? = null,
+    val fileLabel: String = "贴吧公开发言",
+    val threadInput: String = "",
+    val queryKind: PostKind = PostKind.REPLIES,
+    val currentAccount: ResolvedAccount? = null,
+    val resolvedInput: String = "",
+    val resolvedChannel: SearchChannel? = null,
+    val resultKind: PostKind? = null,
+    val listHidden: Boolean = false,
     val datasetGeneration: Int = 0
 ) {
+    // Keep the original account for level checks on existing results.
+    val displayedAccount: ResolvedAccount?
+        get() = currentAccount?.takeIf { resolvedChannel == searchChannel && resolvedInput == targetInput.trim() }
+
     val totalCount: Int get() = records.size
     val forumCount: Int get() = groups.count { it.name.isNotEmpty() }
     val gradedCount: Int get() = groups.sumOf { it.gradedCount }
@@ -59,7 +73,7 @@ data class DeskUiState(
                 (selectedForum == null || g.name == selectedForum) &&
                     (term.isEmpty() ||
                         g.displayName.contains(term, ignoreCase = true) ||
-                        g.replies.any { it.content.contains(term, ignoreCase = true) })
+                        g.replies.any { it.content.contains(term, true) || it.title.contains(term, true) })
             }
         }
 
@@ -107,6 +121,14 @@ class DeskViewModel : ViewModel() {
             }
             it.copy(searchChannel = channel, targetInput = capped)
         }
+    }
+
+    fun setThreadInput(input: String) {
+        _state.update { it.copy(threadInput = input.take(2048)) }
+    }
+
+    fun setQueryKind(kind: PostKind) {
+        _state.update { if (it.isBusy) it else it.copy(queryKind = kind) }
     }
 
     fun setVerifyGrades(enabled: Boolean) {
@@ -174,6 +196,13 @@ class DeskViewModel : ViewModel() {
         if (activeJob?.isActive == true) return
         val input = _state.value.targetInput.trim()
         val channel = _state.value.searchChannel
+        val kind = _state.value.queryKind
+        val tid = if (kind == PostKind.IN_THREAD) {
+            extractThreadIds(_state.value.threadInput).singleOrNull() ?: run {
+                _state.update { it.copy(statusText = "请粘贴一个贴吧原帖链接", statusTone = StatusTone.WARN) }
+                return
+            }
+        } else null
         val doGrades = _state.value.verifyGrades
         if (input.isEmpty()) {
             val msg = when (channel) {
@@ -189,6 +218,9 @@ class DeskViewModel : ViewModel() {
             _state.update {
                 it.copy(
                     isBusy = true,
+                    currentAccount = null,
+                    resultKind = kind,
+                    listHidden = false,
                     statusText = "正在识别账号…",
                     statusTone = StatusTone.BUSY,
                     records = emptyList(),
@@ -196,7 +228,7 @@ class DeskViewModel : ViewModel() {
                     searchQuery = "",
                     selectedForum = null,
                     onlyMissing = false,
-                    tab = ViewTab.FORUMS,
+                    tab = if (kind == PostKind.REPLIES) ViewTab.FORUMS else ViewTab.POSTS,
                     datasetGeneration = it.datasetGeneration + 1
                 )
             }
@@ -207,14 +239,17 @@ class DeskViewModel : ViewModel() {
 
             try {
                 val account = TiebaClient.resolveAccount(input, channel)
+                val thread = tid?.let { ThreadReplySource(it, account) }
                 val safeLabel = account.displayName
                     .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
                     .take(24)
-                    .ifBlank { "贴吧公开回复" }
+                    .ifBlank { "贴吧公开发言" }
                 _state.update {
                     it.copy(
-                        currentPortrait = account.portrait,
-                        fileLabel = "${safeLabel}_公开回复",
+                        currentAccount = account,
+                        resolvedInput = input,
+                        resolvedChannel = channel,
+                        fileLabel = "${safeLabel}_公开${kind.label}",
                         statusText = "已识别账号：${account.displayName}，正在读取第 1 页…"
                     )
                 }
@@ -229,18 +264,31 @@ class DeskViewModel : ViewModel() {
 
                 while (true) {
                     coroutineContext.ensureActive()
+                    val progress = thread?.progress ?: "第 $currentPage 页"
                     _state.update {
-                        it.copy(statusText = "正在读取第 $currentPage 页，已取得 ${collected.size} 条回复…")
+                        it.copy(statusText = "正在读取$progress，已取得 ${collected.size} 条${kind.label}…")
                     }
                     val fetchStart = System.currentTimeMillis()
-                    val batch = TiebaClient.fetchUserPostPage(account, currentPage, rn = 50)
+                    val batch = thread?.next() ?: TiebaClient.fetchUserPostPage(account, currentPage, rn = 50, kind = kind)
+                    if (batch.listHidden) {
+                        _state.update {
+                            it.copy(
+                                isBusy = false,
+                                listHidden = true,
+                                statusTone = StatusTone.WARN,
+                                statusText = if (collected.isEmpty()) "贴吧未开放该账号的${kind.label}列表"
+                                    else "后续${kind.label}列表受限，保留已读取的 ${collected.size} 条"
+                            )
+                        }
+                        return@launch
+                    }
                     if (batch.pageKeys.isNotEmpty()) {
                         val sig = batch.pageKeys.sorted().joinToString(",")
                         if (!pageSignatures.add(sig) && batch.hasMore) {
                             break
                         }
                     }
-                    val added = batch.rows.filter { seenIds.add(it.pid) }
+                    val added = batch.rows.filter { seenIds.add(it.recordKey) }
                     val finalBatch = if (doGrades && grades != null && added.isNotEmpty()) {
                         grades.fill(added, account.portrait)
                     } else {
@@ -254,7 +302,7 @@ class DeskViewModel : ViewModel() {
                             it.copy(
                                 records = snapshot,
                                 groups = grouped,
-                                statusText = "第 $currentPage 页完成，累计 ${snapshot.size} 条回复（${grouped.count { g -> g.name.isNotEmpty() }} 个吧）"
+                                statusText = "第 $currentPage 页完成，累计 ${snapshot.size} 条${kind.label}（${grouped.count { g -> g.name.isNotEmpty() }} 个吧）"
                             )
                         }
                     }
@@ -271,8 +319,14 @@ class DeskViewModel : ViewModel() {
                         isBusy = false,
                         records = finalList,
                         groups = Reports.groups(finalList, it.sortMode),
-                        statusText = "采集完成，共 ${finalList.size} 条回复，可右上角导出 Excel 或 CSV",
-                        statusTone = StatusTone.SUCCESS
+                        statusText = when {
+                            thread?.incomplete == true -> "部分楼中楼未完整返回，已查到 ${finalList.size} 条"
+                            thread != null -> "已核对指定原帖，查到该账号 ${finalList.size} 条公开回复"
+                            finalList.isEmpty() && kind == PostKind.REPLIES -> "主页未查到公开回复，可用「按原帖查」核对"
+                            finalList.isEmpty() -> "未查到公开${kind.label}"
+                            else -> "采集完成，共 ${finalList.size} 条${kind.label}，可从右上角导出 Excel 或 CSV"
+                        },
+                        statusTone = if (thread?.incomplete == true) StatusTone.WARN else StatusTone.SUCCESS
                     )
                 }
             } catch (_: CancellationException) {
@@ -308,7 +362,7 @@ class DeskViewModel : ViewModel() {
             _state.update { it.copy(statusText = "当前没有可补查等级的记录，请先采集或打开 CSV", statusTone = StatusTone.WARN) }
             return
         }
-        val portrait = _state.value.currentPortrait
+        val portrait = _state.value.currentAccount?.portrait
         activeJob = viewModelScope.launch {
             _state.update {
                 it.copy(
@@ -379,20 +433,22 @@ class DeskViewModel : ViewModel() {
                     val stream = inputProvider() ?: throw IllegalStateException("无法打开所选文件。")
                     stream.use { Reports.readCsv(it) }
                 }
-                val baseName = displayName.substringBeforeLast('.').ifBlank { "贴吧公开回复" }
+                val baseName = displayName.substringBeforeLast('.').ifBlank { "贴吧公开发言" }
                 _state.update {
                     it.copy(
                         isBusy = false,
                         records = loaded,
                         groups = Reports.groups(loaded, it.sortMode),
                         fileLabel = baseName,
-                        currentPortrait = null,
+                        currentAccount = null,
+                        resultKind = null,
+                        listHidden = false,
                         searchQuery = "",
                         selectedForum = null,
                         onlyMissing = false,
                         tab = ViewTab.FORUMS,
                         datasetGeneration = it.datasetGeneration + 1,
-                        statusText = "已打开 $displayName（${loaded.size} 条回复）",
+                        statusText = "已打开 $displayName（${loaded.size} 条发言）",
                         statusTone = StatusTone.SUCCESS
                     )
                 }
@@ -417,7 +473,7 @@ class DeskViewModel : ViewModel() {
                     val out = outputProvider() ?: throw IllegalStateException("无法写入目标文件。")
                     out.use { Reports.writeDetailCsv(snapshot, it, includeLevel = true) }
                 }
-                val msg = "已导出 ${snapshot.size} 条回复为 CSV"
+                val msg = "已导出 ${snapshot.size} 条发言为 CSV"
                 _state.update { it.copy(statusText = msg, statusTone = StatusTone.SUCCESS) }
                 onDone(msg)
             } catch (e: Exception) {
@@ -443,7 +499,7 @@ class DeskViewModel : ViewModel() {
                         out.use { WorkbookReport.save(tpl, snapshot, it, sortMode) }
                     }
                 }
-                val msg = "已导出 ${snapshot.size} 条回复至 Excel（${sortMode.label}）"
+                val msg = "已导出 ${snapshot.size} 条发言至 Excel（${sortMode.label}）"
                 _state.update { it.copy(statusText = msg, statusTone = StatusTone.SUCCESS) }
                 onDone(msg)
             } catch (e: Exception) {

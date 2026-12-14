@@ -190,6 +190,24 @@ class CoreTests {
     }
 
     @Test
+    fun livePublicThreadsAndAvatarWhenEnabled() {
+        if (System.getenv("TIEBA_LIVE_TEST") != "1") return
+        runBlocking {
+            val account = TiebaClient.resolveAccount("贴吧活动", SearchChannel.USERNAME)
+            val threads = TiebaClient.fetchUserPostPage(account, 1, kind = PostKind.THREADS).rows
+            val more = TiebaClient.fetchUserPostPage(account, 2, kind = PostKind.THREADS).rows
+            assertTrue("expected another page", more.any { row -> threads.none { it.url == row.url } })
+            assertTrue("missing public threads", threads.isNotEmpty())
+            assertTrue(threads.all { it.isThread && it.url == Reports.cleanThreadUrl(it.url) })
+            assertTrue(threads.any { it.title.isNotBlank() })
+            assertTrue(threads.any { it.content.isNotBlank() })
+            assertTrue(account.displayName.isNotBlank())
+            val bytes = TiebaClient.fetchAvatar(account)
+            assertTrue("expected avatar image", bytes != null && bytes.size > 64)
+        }
+    }
+
+    @Test
     fun liveResolveAndFetchWorksWhenEnabled() {
         if (System.getenv("TIEBA_LIVE_TEST") != "1") return
         runBlocking {

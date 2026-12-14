@@ -91,7 +91,9 @@ internal class ProtoFields(raw: ByteArray) {
             return out.toByteArray()
         }
 
-        fun threadPageRequest(tid: Long, page: Int = 1, reverse: Boolean = false): ByteArray {
+        fun threadPageRequest(
+            tid: Long, page: Int = 1, reverse: Boolean = false, includeComments: Boolean = false
+        ): ByteArray {
             val common = buildMessage {
                 writeInt(it, 1, 2L)
                 writeBytes(it, 2, "12.64.1.1".toByteArray(Charsets.US_ASCII))
@@ -99,6 +101,10 @@ internal class ProtoFields(raw: ByteArray) {
             val data = buildMessage {
                 writeInt(it, 4, tid)
                 writeInt(it, 6, if (reverse) 1L else 0L) // 0 = ascending, 1 = descending (newest first)
+                if (includeComments) {
+                    writeInt(it, 8, 1L) // with_floor
+                    writeInt(it, 9, 20L) // floor_rn
+                }
                 writeInt(it, 13, 30L)
                 writeInt(it, 18, page.toLong())
                 writeBytes(it, 25, common)
@@ -106,7 +112,7 @@ internal class ProtoFields(raw: ByteArray) {
             return buildMessage { writeBytes(it, 1, data) }
         }
 
-        fun floorRequest(tid: Long, pid: Long, nested: Boolean): ByteArray {
+        fun floorRequest(tid: Long, pid: Long, nested: Boolean, page: Int = 1): ByteArray {
             val common = buildMessage {
                 writeInt(it, 1, 2L)
                 writeBytes(it, 2, "22.15.1.0".toByteArray(Charsets.US_ASCII))
@@ -114,7 +120,7 @@ internal class ProtoFields(raw: ByteArray) {
             val data = buildMessage {
                 writeInt(it, 1, tid)
                 writeInt(it, if (nested) 3 else 2, pid)
-                writeInt(it, 4, 1L)
+                writeInt(it, 4, page.toLong())
                 writeBytes(it, 9, common)
             }
             return buildMessage { writeBytes(it, 1, data) }
@@ -146,18 +152,21 @@ internal class ProtoFields(raw: ByteArray) {
             return buildMessage { writeBytes(it, 1, data) }
         }
 
-        fun userPostRequest(uid: Long, page: Int, count: Int): ByteArray {
+        fun userPostRequest(uid: Long, page: Int, count: Int, kind: PostKind = PostKind.REPLIES): ByteArray {
+            require(kind != PostKind.IN_THREAD)
             val common = buildMessage {
                 writeInt(it, 1, 2L)
-                writeBytes(it, 2, "8".toByteArray(Charsets.US_ASCII))
+                val version = if (kind == PostKind.THREADS) "22.15.1.0" else "8"
+                writeBytes(it, 2, version.toByteArray(Charsets.US_ASCII))
             }
             val data = buildMessage {
                 writeInt(it, 1, uid)
                 writeInt(it, 2, count.toLong())
-                writeInt(it, 4, 0L)
+                writeInt(it, 4, if (kind == PostKind.THREADS) 1L else 0L) // is_thread
                 writeInt(it, 5, 1L)
                 writeInt(it, 26, page.toLong())
                 writeBytes(it, 27, common)
+                if (kind == PostKind.THREADS) writeInt(it, 33, 1L)
             }
             return buildMessage { writeBytes(it, 1, data) }
         }

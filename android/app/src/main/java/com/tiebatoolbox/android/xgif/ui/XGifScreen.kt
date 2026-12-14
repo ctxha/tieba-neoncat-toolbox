@@ -1,5 +1,9 @@
 package com.tiebatoolbox.android.xgif.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -94,6 +98,9 @@ fun XGifApp(
     modifier: Modifier = Modifier
 ) {
     val state by vm.state.collectAsState()
+    val pickVideo = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.convertLocalVideo(uri)
+    }
     val context = LocalContext.current
 
     Scaffold(
@@ -142,6 +149,9 @@ fun XGifApp(
                     onQualityChange = vm::setQuality,
                     onKeepMp4Toggle = vm::setKeepMp4,
                     onQuotedToggle = vm::setIncludeQuoted,
+                    onVideoMode = vm::setVideoMode,
+                    onClip = vm::setClip,
+                    onPickVideo = { pickVideo.launch(arrayOf("video/*")) },
                     onStart = vm::startDownload,
                     onStop = vm::stopDownload
                 )
@@ -262,7 +272,7 @@ private fun XGifHeaderBar(
                         }
                     }
                     Text(
-                        text = "循环 GIF 转码 · 批量去重 · X-GIF",
+                        text = "动图提取 · 视频截取 · 循环 GIF",
                         fontSize = 11.5.sp,
                         color = NeonColors.Muted,
                         maxLines = 1,
@@ -475,6 +485,9 @@ private fun XGifDownloadCard(
     onQualityChange: (XGifQuality) -> Unit,
     onKeepMp4Toggle: (Boolean) -> Unit,
     onQuotedToggle: (Boolean) -> Unit,
+    onVideoMode: (Boolean) -> Unit,
+    onClip: (String, String) -> Unit,
+    onPickVideo: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -524,6 +537,20 @@ private fun XGifDownloadCard(
                 }
             }
 
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                .background(NeonColors.SegmentTrack).padding(3.dp)) {
+                for (video in listOf(false, true)) {
+                    val selected = video == state.videoMode
+                    Box(Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) XSkyTint else Color.Transparent)
+                        .clickable(enabled = !state.isBusy) { onVideoMode(video) }
+                        .padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                        Text(if (video) "视频转 GIF" else "提取动图",
+                            color = if (selected) XSkyBlue else NeonColors.Muted,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, fontSize = 14.sp)
+                    }
+                }
+            }
             OutlinedTextField(
                 value = state.input,
                 onValueChange = onInputChange,
@@ -547,6 +574,22 @@ private fun XGifDownloadCard(
                 )
             )
 
+            if (state.videoMode) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ClipField("开始时间（秒）", state.clipStart, !state.isBusy, Modifier.weight(1f)) {
+                        onClip(it, state.clipLength)
+                    }
+                    ClipField("截取时长（秒）", state.clipLength, !state.isBusy, Modifier.weight(1f)) {
+                        onClip(state.clipStart, it)
+                    }
+                }
+                Text(
+                    if (state.clip == null) "开始时间需为非负数，时长为 0.1 到 30 秒，最多两位小数。"
+                    else "每段最多 30 秒，到片尾自动结束。单个源视频上限 128 MB。保留 MP4 时保存 X 完整原视频。",
+                    color = if (state.clip == null) NeonColors.Rose else NeonColors.Muted,
+                    fontSize = 12.sp, lineHeight = 17.sp
+                )
+            }
             Text(
                 text = "导出画质（${state.quality.detail}）",
                 fontSize = 12.sp,
@@ -604,7 +647,7 @@ private fun XGifDownloadCard(
                     selected = state.includeQuoted,
                     enabled = !state.isBusy,
                     onClick = { onQuotedToggle(!state.includeQuoted) },
-                    label = { Text("包含引用帖动图", fontSize = 11.5.sp) },
+                    label = { Text(if (state.videoMode) "包含引用帖视频" else "包含引用帖动图", fontSize = 11.5.sp) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = NeonColors.AmberTint,
                         selectedLabelColor = NeonColors.Amber,
@@ -633,12 +676,12 @@ private fun XGifDownloadCard(
                 ) {
                     Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("停止下载", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text("停止处理", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 }
             } else {
                 Button(
                     onClick = onStart,
-                    enabled = count > 0 && !state.isVerifyingAccount,
+                    enabled = count > 0 && !state.isVerifyingAccount && (!state.videoMode || state.clip != null),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(46.dp),
@@ -651,14 +694,38 @@ private fun XGifDownloadCard(
                     Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(19.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (count > 0) "开始下载并转 GIF（$count 条）" else "开始下载并转 GIF",
+                        text = (if (state.videoMode) "提取 X 视频并转 GIF" else "开始下载并转 GIF") +
+                            if (count > 0) "（$count 条）" else "",
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp
                     )
                 }
+                if (state.videoMode) {
+                    OutlinedButton(
+                        onClick = onPickVideo,
+                        enabled = state.clip != null && !state.isVerifyingAccount,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text("选择手机视频并转换", color = XSkyBlue) }
+                }
             }
         }
     }
+}
+
+@Composable
+private fun ClipField(label: String, value: String, enabled: Boolean, modifier: Modifier, change: (String) -> Unit) {
+    OutlinedTextField(
+        value = value, onValueChange = change, enabled = enabled, singleLine = true, modifier = modifier,
+        label = { Text(label, fontSize = 12.sp, color = NeonColors.Muted) },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        shape = RoundedCornerShape(10.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedTextColor = NeonColors.Ink, unfocusedTextColor = NeonColors.Ink,
+            focusedBorderColor = XSkyBlue, unfocusedBorderColor = NeonColors.BorderStrong,
+            cursorColor = XSkyBlue
+        )
+    )
 }
 
 @Composable

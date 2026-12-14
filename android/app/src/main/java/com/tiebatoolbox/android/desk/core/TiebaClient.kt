@@ -34,13 +34,19 @@ enum class SearchChannel(val label: String) {
 data class ResolvedAccount(
     val uid: Long,
     val portrait: String,
-    val displayName: String
-)
+    val displayName: String,
+    val tiebaId: String = ""
+) {
+    val avatarUrl: String?
+        get() = portrait.takeIf { it.matches(Regex("""tb\.[A-Za-z0-9._-]{1,180}""")) }
+            ?.let { "https://himg.bdimg.com/sys/portrait/item/$it" }
+}
 
 data class PageBatch(
     val hasMore: Boolean,
     val rows: List<ReplyRecord>,
-    val pageKeys: List<String>
+    val pageKeys: List<String>,
+    val listHidden: Boolean = false
 )
 
 object TiebaClient {
@@ -333,7 +339,7 @@ object TiebaClient {
             throw IOException("请求失败。")
         }
 
-    suspend fun resolveAccount(input: String, channel: SearchChannel? = null): ResolvedAccount {
+    suspend fun resolveAccount(input: String, channel: SearchChannel? = null, profileOnly: Boolean = false): ResolvedAccount {
         val (parsedKey, value) = if (channel != null) parseTarget(input, channel) else parseTarget(input)
         var lookupKey = parsedKey
         var portrait = if (lookupKey == "id" && value.startsWith("tb.")) cleanPortrait(value) else ""
@@ -404,19 +410,67 @@ object TiebaClient {
         }
         val user = root.child(2).child(1)
         val privPost = user.child(45).number(4)
-        if (privPost != 0L && privPost != 1L) {
+        if (!profileOnly && privPost != 0L && privPost != 1L) {
             throw IOException("该账号的发言列表未公开。")
         }
         val uid = user.number(2).takeIf { it > 0L } ?: uidHint
         if (uid <= 0L) {
             throw IOException("未能识别账号编号，请确认主页链接、贴吧 ID 或用户名是否正确。")
         }
-        val displayName = user.text(4).ifBlank { user.text(3).ifBlank { value } }
-        return ResolvedAccount(uid = uid, portrait = portrait, displayName = displayName)
+        val displayName = user.text(4).trim().ifEmpty { user.text(3).trim() }
+            .ifEmpty { if (lookupKey == "un") value else "未提供昵称" }
+        val tiebaId = user.text(120).takeIf { PURE_DIGITS_REGEX.matches(it) }
+            ?: if (channel == SearchChannel.TIEBA_ID) extractTiebaIdDigits(input) else ""
+        return ResolvedAccount(uid, cleanPortrait(user.text(5)).ifBlank { portrait }, displayName, tiebaId)
     }
 
-    suspend fun fetchUserPostPage(account: ResolvedAccount, page: Int, rn: Int = 50): PageBatch {
-        val raw = postProto("/c/u/feed/userpost", 303002, ProtoFields.userPostRequest(account.uid, page, rn))
+    internal suspend fun fetchAvatar(account: ResolvedAccount): ByteArray? {
+        val url = account.avatarUrl ?: return null
+        return withContext(Dispatchers.IO) {
+            try {
+                readAvatar(url)
+            } catch (_: java.net.SocketTimeoutException) {
+                // A slow image host should not invalidate a resolved account.
+                delay(350)
+                readAvatar(url)
+            }
+        }
+    }
+
+    private fun readAvatar(url: String): ByteArray? {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
+            conn.useCaches = false
+            val limit = 1024 * 1024
+            if (conn.responseCode != 200 || conn.contentLength > limit ||
+                conn.contentType?.startsWith("image/", ignoreCase = true) != true) return null
+            return conn.inputStream.use { input ->
+                val bytes = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                while (true) {
+                    val count = input.read(buf)
+                    if (count < 0) break
+                    if (bytes.size() + count > limit) return null
+                    bytes.write(buf, 0, count)
+                }
+                bytes.toByteArray()
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun fetchUserPostPage(
+        account: ResolvedAccount, page: Int, rn: Int = 50, kind: PostKind = PostKind.REPLIES
+    ): PageBatch {
+        val raw = postProto("/c/u/feed/userpost", 303002, ProtoFields.userPostRequest(account.uid, page, rn, kind))
+        return parseUserPostPage(raw, account, kind)
+    }
+
+    internal fun parseUserPostPage(raw: ByteArray, account: ResolvedAccount, kind: PostKind): PageBatch {
         val root = ProtoFields(raw)
         val err = root.child(1)
         val errNo = err.number(1)
@@ -429,6 +483,11 @@ object TiebaClient {
         }
         val observed = Reports.nowBeijing()
         val dataNode = root.child(2)
+        // UserPost.DataRes.hide_post applies to the requested list only.
+        // mask_type can also be present on a fully readable page.
+        if (dataNode.number(2) == 1L) {
+            return PageBatch(false, emptyList(), emptyList(), listHidden = true)
+        }
         val rows = ArrayList<ReplyRecord>()
         val keys = ArrayList<String>()
 
@@ -436,43 +495,51 @@ object TiebaClient {
             val tid = item.number(2)
             val topPid = item.number(3)
             val fname = item.text(6)
-            var title = item.text(7)
-            if (title.startsWith("回复：")) title = title.substring(3)
+            if (tid <= 0L) continue
+            val authorId = item.number(18)
+            val portrait = cleanPortrait(item.text(19))
+            if (authorId > 0 && authorId != account.uid) continue
+            if (portrait.isNotEmpty() && portrait != account.portrait) continue
             val nameShow = item.text(35).ifBlank { item.text(10).ifBlank { account.displayName } }
-            val portrait = cleanPortrait(item.text(19)).ifBlank {
-                if (item.number(18) == account.uid) account.portrait else ""
+            if (kind == PostKind.THREADS) {
+                // Field 49 is the first floor. Field 8 groups replies and must never supply the thread body.
+                if (authorId != account.uid && portrait.isEmpty()) continue
+                val first = item.children(49)
+                if (first.isEmpty() && item.children(8).isNotEmpty()) continue
+                val text = formatContent(first, richText = true)
+                val body = buildString {
+                    append(text)
+                    if (!text.contains("[图片]") && item.children(16).any { it.number(1) != 5L }) append("[图片]")
+                    if (!text.contains("[视频]") && item.children(29).isNotEmpty()) append("[视频]")
+                    if (!text.contains("[语音]") && item.children(23).isNotEmpty()) append("[语音]")
+                }
+                keys.add("1/$tid")
+                rows.add(
+                    ReplyRecord(
+                        pid = if (topPid > 0L) topPid.toString() else "tid:$tid",
+                        type = kind.label,
+                        time = Reports.formatEpochBeijing(item.number(5)),
+                        author = nameShow,
+                        forum = fname,
+                        title = item.text(7),
+                        content = body,
+                        url = "$WEB_SITE/p/$tid",
+                        level = "",
+                        levelSource = "主页未提供有效吧等级",
+                        observedAt = observed
+                    )
+                )
+                continue
             }
+            val title = item.text(7).removePrefix("回复：")
             for (sub in item.children(8)) {
                 val pid = sub.number(4)
                 val nested = sub.number(3) == 1L
                 val typeCode = if (nested) "3" else "2"
                 keys.add("$typeCode/$tid/$pid")
-                if (tid <= 0L || pid <= 0L) continue
-                if (portrait.isNotEmpty() && portrait != account.portrait) continue
+                if (pid <= 0L) continue
 
                 val subTime = sub.number(2).takeIf { it > 0L } ?: item.number(5)
-                val body = StringBuilder()
-                for (ab in sub.children(1)) {
-                    val abType = ab.number(1)
-                    val abText = ab.text(2)
-                    val abLink = ab.text(3)
-                    val abSrc = ab.text(4)
-                    val abUn = ab.text(5)
-                    when {
-                        abSrc.isNotEmpty() -> body.append("[图片]").append(abSrc)
-                        abType == 1L -> {
-                            body.append(abText)
-                            if (abLink.isNotEmpty() && abLink != abText) body.append(' ').append(abLink)
-                        }
-                        abType == 2L || abType == 11L -> body.append(abText.ifEmpty { "[表情]" })
-                        abType == 5L -> body.append("[视频]").append(abLink.ifEmpty { abText })
-                        abType == 10L -> body.append("[语音]")
-                        else -> {
-                            val s = abText.ifEmpty { abUn }
-                            body.append(s.ifEmpty { "[内容片段 $abType]" })
-                        }
-                    }
-                }
                 val url = if (nested) {
                     "$WEB_SITE/p/$tid?pid=$pid&cid=$pid#$pid"
                 } else {
@@ -486,7 +553,7 @@ object TiebaClient {
                         author = nameShow,
                         forum = fname,
                         title = title,
-                        content = body.toString(),
+                        content = formatContent(sub.children(1)),
                         url = url,
                         level = "",
                         levelSource = "主页未提供有效吧等级",
@@ -496,6 +563,34 @@ object TiebaClient {
             }
         }
         return PageBatch(hasMore = rows.isNotEmpty(), rows = rows, pageKeys = keys)
+    }
+
+    internal fun formatContent(fragments: List<ProtoFields>, richText: Boolean = false): String {
+        val body = StringBuilder()
+        for (ab in fragments) {
+            val abType = ab.number(1)
+            val abText = ab.text(2)
+            val abLink = ab.text(3)
+            val abSrc = ab.text(4)
+            val abUn = if (richText && abType != 4L) "" else ab.text(5)
+            when {
+                richText && abType == 3L -> body.append("[图片]")
+                !richText && abSrc.isNotEmpty() -> body.append("[图片]").append(abSrc)
+                abType == 1L -> {
+                    body.append(abText)
+                    if (abLink.isNotEmpty() && abLink != abText) body.append(' ').append(abLink)
+                }
+                richText && abType == 4L -> body.append(abText.ifEmpty { "@$abUn" })
+                abType == 2L || abType == 11L -> body.append(abText.ifEmpty { "[表情]" })
+                abType == 5L -> body.append("[视频]").append(abLink.ifEmpty { abText })
+                abType == 10L -> body.append("[语音]")
+                else -> {
+                    val s = abText.ifEmpty { abUn }
+                    if (!richText || s.isNotEmpty()) body.append(s.ifEmpty { "[内容片段 $abType]" })
+                }
+            }
+        }
+        return body.toString()
     }
 }
 

@@ -77,6 +77,7 @@ private fun MediaMetadataRetriever.copyFrame(us: Long, size: VideoSize, pixels: 
 object AndroidGifConverter {
     suspend fun convertMp4ToGif(
         mp4File: File, gifFile: File, quality: XGifQuality,
+        clip: VideoClip? = null,
         onNotice: (String) -> Unit = {},
         onFrameProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ) = withContext(Dispatchers.Default) {
@@ -84,10 +85,12 @@ object AndroidGifConverter {
         // Keep small clips independent of Android's media stack. Native retries truncate any partial GIF.
         if (mp4File.length() in 12..SoftwareGif.MAX_BYTES) {
             try {
-                SoftwareGif.convert(mp4File, gifFile, quality, onNotice, onFrameProgress)
+                SoftwareGif.convert(mp4File, gifFile, quality, onNotice, onFrameProgress, clip)
                 coroutineContext.ensureActive()
                 if (gifFile.length() > 32L) return@withContext
                 onNotice("内置解码输出不完整，切换系统解码…")
+            } catch (range: ClipRangeException) {
+                throw range
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
@@ -123,7 +126,7 @@ object AndroidGifConverter {
                     onNotice("已从" + source + "读取尺寸 " + display.w + "×" + display.h)
                 }
                 val size = display.fit(quality.maxWidth)
-                val timing = GifTiming(readVideo { meta.durationOr(track) }, quality.targetFps)
+                val timing = clipTiming(readVideo { meta.durationOr(track) }, quality.targetFps, clip)
                 gifFile.outputStream().buffered(65536).use { out ->
                     val frames = GifFrames(out, size, timing)
                     val pixels = IntArray(size.w * size.h)
@@ -144,8 +147,8 @@ object AndroidGifConverter {
                     val track = format.info()
                     val rotation = track.rotation ?: meta.rotation ?: 0
                     val size = readVideo { track.displaySize(meta) { null } }.fit(quality.maxWidth)
-                    val timing = GifTiming(readVideo { track.durationOr(meta) }, quality.targetFps)
-                    // Truncate any incomplete output before restarting at time zero.
+                    val timing = clipTiming(readVideo { track.durationOr(meta) }, quality.targetFps, clip)
+                    // Truncate any incomplete output before retrying the selected segment.
                     gifFile.outputStream().buffered(65536).use { out ->
                         val frames = GifFrames(out, size, timing)
                         decodeTrack(extractor, format, rotation, frames, onFrameProgress)
@@ -156,7 +159,7 @@ object AndroidGifConverter {
                 val first = failure.cause?.javaClass?.simpleName
                 val second = fallback.cause?.javaClass?.simpleName
                 throw IOException("MP4 解码失败（$first / $second，" + mp4File.length() +
-                    " 字节）。可勾选「同时保留 MP4」保存原文件。", fallback)
+                    " 字节）。请尝试 H.264 编码的 MP4 文件。", fallback)
                     .apply { addSuppressed(failure) }
             }
         }
@@ -184,6 +187,12 @@ object AndroidGifConverter {
             var inputEnd = false
             var idle = 0
             var startUs: Long? = null
+            if (timing.startMs > 0) {
+                // Keep timestamps relative to the source, not the keyframe we seek to.
+                val origin = extractor.sampleTime.coerceAtLeast(0L)
+                readVideo { extractor.seekTo(origin + timing.startMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC) }
+                startUs = origin
+            }
             while (index < timing.count) {
                 coroutineContext.ensureActive()
                 if (++idle > 500) throw ReadFailure(IOException("解码等待超时。"))

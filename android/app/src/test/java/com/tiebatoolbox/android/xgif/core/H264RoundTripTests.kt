@@ -27,6 +27,28 @@ class H264RoundTripTests {
             assertEquals(++progress, n)
         }
         assertEquals(9, progress)
+        val clip = File(dir, "gray-clip.gif")
+        var count = 0
+        AndroidGifConverter.convertMp4ToGif(input, clip, XGifQuality.ORIGINAL, VideoClip(300, 200)) { n, total ->
+            assertEquals(4, total)
+            assertEquals(++count, n)
+        }
+        assertEquals(4, count)
+        val clipped = clip.readBytes()
+        // Four samples at 20 fps become two distinct 100 ms frames after deduplication.
+        var offset = 13 + 768 + 19
+        repeat(2) {
+            assertEquals(0x21, clipped[offset].toInt())
+            assertEquals(10, clipped[offset + 4].toInt())
+            offset += 8
+            assertEquals(0x2c, clipped[offset].toInt())
+            val hasPalette = clipped[offset + 9].toInt() and 128 != 0
+            offset += 11 + if (hasPalette) 768 else 0
+            while (clipped[offset].toInt() != 0) offset += 1 + (clipped[offset].toInt() and 255)
+            offset++
+        }
+        assertEquals(clipped.lastIndex, offset)
+        assertEquals(0x3b, clipped.last().toInt())
         val bytes = result.readBytes()
         fun byte(at: Int) = bytes[at].toInt() and 255
         fun word(at: Int) = byte(at) or (byte(at + 1) shl 8)
@@ -51,6 +73,13 @@ class H264RoundTripTests {
             assertTrue(pixel in 0..255)
             val level = byte(palette + 3 * pixel)
             assertTrue("incorrect display order at $frame", level > previous)
+            if (frame == 3) {
+                // The selected fourth frame is the GIF's first, with its own global palette.
+                val firstCode = 13 + 768 + 19 + 8 + 10 + 3
+                val index = ((clipped[firstCode].toInt() and 255) shr 1) or
+                    ((clipped[firstCode + 1].toInt() and 1) shl 7)
+                assertEquals(level, clipped[13 + index * 3].toInt() and 255)
+            }
             previous = level
             while (byte(at) > 0) at += byte(at) + 1
             at++
